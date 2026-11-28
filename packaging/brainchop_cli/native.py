@@ -15,7 +15,7 @@ import subprocess
 NATIVE_MODELS = {
     "mindgrab": "Skull stripping in any modality (native)",
     "mindmap": "18-class cortical and subcortical segmentation (native, default)",
-    "mindmap-omni": "Contrast-agnostic 18-class segmentation: T2w, FLAIR, T1w, ULF, PET (native)",
+    "mindmap-omni": "Contrast-agnostic 18-class segmentation: T2w, FLAIR, T1w, 7T, ULF, PET, CT (native)",
     "mindsnap": "104-class Desikan-Killiany cortical and subcortical parcellation (native)",
     "mindmap-fast": "Fast lightweight 18-class segmentation (native)",
 }

@@ -3,14 +3,14 @@
  * Do not edit: `make check-generated` regenerates this and fails on a diff.
  *
  * Model:       mindmap_omni
- * Description: contrast-agnostic 18-class brain segmentation (T2w, FLAIR, T1w, PDw, ULF, FDG-PET; 24-channel)
+ * Description: contrast-agnostic 18-class brain segmentation (T2w, FLAIR, T1w, PDw, 7T, ULF, FDG-PET, CT; 24-channel)
  */
 #ifndef BC_MODEL_DEF_MINDMAP_OMNI_H
 #define BC_MODEL_DEF_MINDMAP_OMNI_H
 
 #define BC_MINDMAP_OMNI_NAME "mindmap_omni"
 #define BC_MINDMAP_OMNI_CLI_NAME "mindmap-omni"
-#define BC_MINDMAP_OMNI_DESCRIPTION "contrast-agnostic 18-class brain segmentation (T2w, FLAIR, T1w, PDw, ULF, FDG-PET; 24-channel)"
+#define BC_MINDMAP_OMNI_DESCRIPTION "contrast-agnostic 18-class brain segmentation (T2w, FLAIR, T1w, PDw, 7T, ULF, FDG-PET, CT; 24-channel)"
 
 /* Architecture, derived from model.json. */
 #define BC_MINDMAP_OMNI_CHAN 24

@@ -33,11 +33,11 @@ All five models are compiled directly into self-contained binaries (no separate 
 | --- | --- | --- | ---: | ---: | --- | --- |
 | `mindgrab` (`--skull-strip`) | MindGrab | `brainchop-mindgrab` | 145K | 2 | T1, T2, FLAIR, DWI, EPI, MRA, PDw, qT1, CT, PET | Modality-agnostic skull stripping & brain masking (`--mask`, `--border`, `--crop`) |
 | `mindmap` *(default)* | MindMap-24 | `brainchop-mindmap` | 188K | 18 | 3D T1w MRI | Primary T1w cortical & subcortical segmentation; optional experimental GM/WM/CSF tissue fractions (`--pve`) |
-| `mindmap-omni` | MindMap-Omni | `brainchop-mindmap-omni` | 188K | 18 | T2w, FLAIR, T1w, PDw, T1ce, ULF 64 mT, FDG-PET | Contrast-agnostic 18-class segmentation for non-T1, multi-contrast, low-field, tilted, and lesioned scans |
+| `mindmap-omni` | MindMap-Omni (`v6.3`) | `brainchop-mindmap-omni` | 188K | 18 | T2w, FLAIR, T1w, PDw, T1ce, 7T, ULF 64 mT, FDG-PET, CT | Contrast-agnostic 18-class segmentation for non-T1, multi-contrast, 7T, low-field, tilted, lesioned, and CT scans (automatic raw-HU → Cormack detection) |
 | `mindsnap` | MindSnap-104 | `brainchop-mindsnap` | 190K | 104 | 3D T1w MRI | Desikan-Killiany cortical + subcortical + 5-part corpus callosum parcellation |
 | `mindmap-fast` | MindMap-16 (v4.1) | `brainchop-mindmap-fast` | 84K | 18 | 3D T1w MRI | Fast lightweight 18-class cortical & subcortical segmentation (`16chan18cls` alias); atrophy-repaired and clinical-scan-hardened |
 
-*Training & label provenance:* `mindmap`, `mindsnap`, and `mindmap-fast` are trained on synthetic and T1w brain volumes supervised with FreeSurfer-convention anatomical parcellation labels; `mindmap-omni` uses the exact same 24-channel 18-class MeshNet graph trained with contrast-agnostic multi-modal physics synthesis (T2w/FLAIR/PDw/T1ce/ULF/FDG-PET, thick slices, head tilts, MS WMH & chronic stroke lesions); `mindgrab` is trained on multi-contrast synthetic and multi-modal neuroimaging volumes ([Fani et al., 2026](https://doi.org/10.1016/j.neuroimage.2026.122074)). The companion manuscript also evaluates a 50-class variant (`MindSnap-50`), omitted from this default runtime bundle to keep package footprints small.
+*Training & label provenance:* `mindmap`, `mindsnap`, and `mindmap-fast` are trained on synthetic and T1w brain volumes supervised with FreeSurfer-convention anatomical parcellation labels; `mindmap-omni` uses the exact same 24-channel 18-class MeshNet graph trained with contrast-agnostic multi-modal physics synthesis (T2w/FLAIR/PDw/T1ce/7T B1+ & MP2RAGE/ULF/FDG-PET/Cormack CT, thick slices, partial-slab EPI, head tilts, MS WMH & chronic stroke lesions) paired with deterministic automatic raw-HU CT detection (`auto_ct_cormack`, `soft_iqr <= 160` HU); `mindgrab` is trained on multi-contrast synthetic and multi-modal neuroimaging volumes ([Fani et al., 2026](https://doi.org/10.1016/j.neuroimage.2026.122074)). The companion manuscript also evaluates a 50-class variant (`MindSnap-50`), omitted from this default runtime bundle to keep package footprints small.
 
 ### Validation Summary & Known Limitations
 
@@ -60,21 +60,23 @@ Metrics below are from the locked evaluation ledger (`v4.0` release weights for 
 
 **Choosing between `mindmap` and `mindmap-fast`:** Both 18-class models are trained for clinical and dementia research cohorts. `mindmap-fast` (`v4.1`) delivers strong dementia morphometry (OASIS-3 AD vs CN `%TBVV` AUROC `0.830`, HarP AD vs CN AUROC `0.881`, Emory hippocampal Dice `0.810`), thick-slice robustness (`0.772` at 5 mm), and lower focal-lesion false positives on surgical resections (`40.0%` vs `46.1%`) and stroke (`58.7%` vs `74.7%`) than `mindmap` (`v4.0`) at ~1.3 GiB peak memory and 2.3 s on Apple M1 WebGPU. Choose `mindmap` (`v4.0`) when you need experimental `--pve` tissue fractions, finer sulcal detail, or higher HarP hippocampal asymmetry correlation (`r = 0.794` vs `0.640`).
 
-**Contrast-agnostic (`mindmap-omni`) external evaluation (424 scans across 8 cohorts, 8-bit WebGPU V4):**
+**Contrast-agnostic (`mindmap-omni` `v6.3`) external evaluation (424 MRI/PET scans + 20 clinical CTs + 65 tilt/shift runs, 8-bit WebGPU V4):**
 
 | External Cohort | `mindmap-omni` | `mindmap` *(T1w)* | SynthSeg-robust | SynthSeg 2.0 |
 | --- | ---: | ---: | ---: | ---: |
-| CERMEP Clinical FLAIR (`N=37`, `0rt`) | **0.905** | 0.659 | 0.888 | 0.904 |
-| CERMEP FDG-PET Zero-Shot (`N=37`, Dice / max neck leak) | **0.731** (**0.00 mL**) | 0.562 | 0.700 | 0.592 |
-| 64 mT Portable MRI (`N=23`, 2.34 mm / 5 mm) | **0.677 / 0.501** | 0.635 / 0.443 | 0.677 / 0.500 | 0.620 / 0.420 |
-| MS Clinical Shifts (`N=36`, FLAIR / T2w / PDw / T1ce) | 0.880 / 0.891 / 0.877 / 0.916 | 0.549 / 0.629 / 0.806 / 0.869 | — | 0.889 / 0.902 / 0.899 / 0.927 |
-| MS WMH→WM Preservation (FLAIR / T2w / T1w) | **87.6% / 81.6%** / 80.2% | 34.4% / 55.6% / 69.5% | — | 85.7% / 78.8% / 89.2% |
-| ARC Chronic Stroke T2w (`N=40`, lesion excluded ↑) | **24.7%** | 11.3% | 10.0% | 15.5% |
-| HCP 0.7 mm T2w (`N=20`, 16-class Dice / Ctx VolR) | 0.824 (**1.004**) | 0.780 | 0.827 (1.036) | **0.846** (1.028) |
-| Mindboggle Manual NMM (`N=20`, 16-class / sulcal F1) | 0.816 / **0.599** | **0.843** / 0.525 | 0.761 / 0.387 | 0.826 / 0.581 |
-| 65-Run Head Tilt Reliability (Tilt Dice / Vol Drift ↓) | **0.869 / 6.8%** | — | 0.838 / 14.5% | 0.826 / 18.1% |
+| CERMEP Clinical FLAIR (`N=37`, `0rt`) | **0.906** | 0.659 | 0.888 | 0.904 |
+| CERMEP FDG-PET Zero-Shot (`N=37`, Dice / max neck leak) | **0.734** (**0.00 mL**) | 0.562 | 0.700 | 0.592 |
+| 64 mT Portable MRI (`N=23`, 2.34 mm / 5 mm) | **0.679 / 0.504** | 0.635 / 0.443 | 0.677 / 0.500 | 0.620 / 0.420 |
+| MS Clinical Shifts (`N=36`, FLAIR / T2w / PDw / T1ce) | 0.881 / 0.891 / 0.878 / 0.915 | 0.549 / 0.629 / 0.806 / 0.869 | — | 0.889 / 0.902 / 0.899 / 0.927 |
+| MS WMH→WM Preservation (FLAIR / T2w) | **87.5% / 81.4%** | 34.4% / 55.6% | — | 85.7% / 78.8% |
+| ARC Chronic Stroke T2w (`N=40`, lesion excluded ↑) | **23.2%** | 11.3% | 10.0% | 15.5% |
+| HCP 0.7 mm T2w (`N=20`, 16-class Dice / Ctx VolR) | 0.826 (**1.004**) | 0.780 | 0.827 (1.036) | **0.846** (1.028) |
+| Mindboggle Manual NMM (`N=20`, 16-class / sulcal F1) | 0.816 / **0.600** | **0.843** / 0.525 | 0.761 / 0.387 | 0.826 / 0.581 |
+| 65-Run Head Tilt Reliability (Tilt Dice / Vol Drift ↓) | **0.870 / 6.4%** | — | 0.838 / 14.5% | 0.826 / 18.1% |
+| Clinical Raw-HU Head CT (`cim_ct`, `N=20`, auto-Cormack Brain Mask Dice) | **0.818** *(20/20 auto-detected)* | — | — | — |
+| `CT_Philips` Clinical CT (auto-Cormack vs SynthSeg 2.0 `--ct` / SIAM v0.3) | **0.785** / **0.727** | — | — / 0.735 | 1.000 / 0.763 |
 
-*Use `mindmap` (or `mindsnap` for 104-class parcellation) when inputs are known 3D T1w scans; use `mindmap-omni` for T2w, FLAIR, PDw, T1ce, ultra-low-field 64 mT, FDG-PET, heavily tilted, or mixed/unlabeled clinical archives.*
+*Use `mindmap` (or `mindsnap` for 104-class parcellation) when inputs are known 3D T1w scans; use `mindmap-omni` for T2w, FLAIR, PDw, T1ce, 7T, ultra-low-field 64 mT, FDG-PET, raw-HU CT (Cormack conversion triggers automatically without `--ct`; `23/23` raw-HU CT recall, `0/543` false positives across external MRI/PET/pre-conformed volumes), heavily tilted, or mixed/unlabeled clinical archives.*
 
 **Known limitations:**
 - **Thick-slice clinical scans (5 mm):** `mindmap-fast` (`v4.1`) is trained with anisotropic clinical degradation and reaches `0.772` Shared-11 Dice on 5 mm acquisitions (`+5.75 pp` over legacy v3.5), narrowing most of the gap to SynthSeg 2.0 (`0.791`) and FastSurferVINN (`0.789`), whereas isotropic-trained `mindmap` / `mindsnap` (`v4.0`) score `0.729` at 5 mm.
@@ -89,7 +91,7 @@ Every binary and npm asset in this repository is built directly from the verifie
 | --- | --- | --- | --- | --- |
 | `mindgrab` | MindGrab (NeuroImage 2026) | `c9a01490fe2d13acc1515fd019b69db176ebe6f40c9b84aeb77f25acbc2ee0f3` | `21bf4c811a4790fa2498a49f2aa9042f9108964111b54a006fde1194b0e0e7b9` | — |
 | `mindmap` | MindMap-24 | `58006d1951212bf33695a8f4409823e872902a6e060b21e87d3fd65c1eb7c4e5` | `b86e11e7884061b81c2ac6d253c90933a3651e0accb7657b9c90f98afcee76ef` | `f6b60026daccabc689ff56bbadd5c1141a5645529f75eb998fe58426ac7f1b48` |
-| `mindmap-omni` | MindMap-Omni | `f284e2ece55f4a9ffc014bcf2e2923d17704888e5b2552171b4ea9dbd5bf5d2a` | `6bc132346972ec07dc9cd8f82ea3c317261c716fbfc39af0d7c3d217d6d81ded` | `0747a3219f77558418d3b67e7b1e07f7c206a0bd7591b286331d09fcf6bebfaa` |
+| `mindmap-omni` | MindMap-Omni (`v6.3`) | `1cae7ac7fd3e48c6c9bc91899b69b98897d066146129ae6a29c64e5859f83b2d` | `91d54e4f3f8eb006603a329ad0fe50c4c76daaae088f48a08c6707f5ce3dc40f` | `ca50cef6cdd8c4b5bd254193f0f3d2fe6af103a352dda7189b47de3bd43f18b7` |
 | `mindsnap` | MindSnap-104 | `995cdb522ba941b41ba7ab61d0484e8700f6c3d6084398ce28c6ce75d1ca2a1a` | `e485cac1ffc5bfc55a9cbca848d4fdae4a99a9f06cdec7e5d55e7801b9e44540` | `6b713d9d995bcce0ad5dd6c129f022aeb0241812f5acf64610f4a43ea6544bbc` |
 | `mindmap-fast` | MindMap-16 (v4.1) | `f6ea86f9836d60a08b04b358ef5bc278c2f5f204f33fa12295e550333cf0afb3` | `cfc06473c083108de1df8b0d9f5ab2993753efeb4e90f1684060cbda64420591` | `a255782088a5843b8ae10433fb8d487dd36774f852e2427bb7c86b560d1a054c` |
 
@@ -217,7 +219,7 @@ Install `@brainchop/core` via npm (`npm install @brainchop/core`) — see [js/RE
   ```text
   brainchop <version> <model>/<sha256[:8]> <backend>[ <mode>]
   ```
-  where `<sha256[:8]>` is the first 8 lowercase hex characters of the shipped `model.bin` SHA-256 digest (matching [Weight Provenance](#weight-provenance-sha-256) above), so outputs uniquely identify both the exact weights and execution backend even when checkpoints are updated between version bumps (e.g., `brainchop 1.1.2 mindmap/58006d19 metal turbo`, `brainchop 1.1.2 mindsnap/995cdb52 cpu exact`, `brainchop 1.1.2 mindmap/58006d19 metal pve`, `brainchop 1.1.2 mindmap/58006d19 webgpu`).
+  where `<sha256[:8]>` is the first 8 lowercase hex characters of the shipped `model.bin` SHA-256 digest (matching [Weight Provenance](#weight-provenance-sha-256) above), so outputs uniquely identify both the exact weights and execution backend even when checkpoints are updated between version bumps (e.g., `brainchop 1.1.4 mindmap/58006d19 metal turbo`, `brainchop 1.1.4 mindsnap/995cdb52 cpu exact`, `brainchop 1.1.4 mindmap/58006d19 metal pve`, `brainchop 1.1.4 mindmap/58006d19 webgpu`).
 - Output `intent_code` follows NIfTI-1 conventions: categorical label volumes (`mindmap`, `mindsnap`, `mindmap-fast`) and `mindgrab --mask` set `NIFTI_INTENT_LABEL` (`1002`); continuous partial-volume maps (`--pve`) and raw `--export-classes` maps set `NIFTI_INTENT_NONE` (`0`); `mindgrab` skull-stripped intensity outputs preserve the input volume's intent and datatype.
 
 ## Documentation

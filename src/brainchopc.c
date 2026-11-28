@@ -754,7 +754,14 @@ static int run_model_ex(nifti_image *original, int input_datatype,
 		nifti_image_free(conformed);return 1;
 	}
 	bc_stage("copy");
-	if(cli->ct&&brainchopc_hounsfield_to_cormack(conformed)) {
+	int apply_ct=cli->ct;
+#if defined(BC_MODEL_IS_MINDMAP_OMNI)
+	if(!apply_ct&&brainchopc_is_raw_hu_ct(conformed)) {
+		fprintf(stderr,"brainchop-core: detected raw-HU CT input; applying Hounsfield-to-Cormack transform\n");
+		apply_ct=1;
+	}
+#endif
+	if(apply_ct&&brainchopc_hounsfield_to_cormack(conformed)) {
 		fprintf(stderr,"brainchop-core: CT conversion failed\n");
 		nifti_image_free(conformed);return 1;
 	}

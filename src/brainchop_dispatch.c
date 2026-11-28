@@ -44,7 +44,7 @@ typedef struct {
 static const bc_model_entry BC_MODELS[] = {
 	{ "mindgrab",     "Skull stripping in any modality" },
 	{ "mindmap",      "18-class cortical and subcortical segmentation (default)" },
-	{ "mindmap-omni", "Contrast-agnostic 18-class segmentation (T2w, FLAIR, T1w, ULF, PET)" },
+	{ "mindmap-omni", "Contrast-agnostic 18-class segmentation (T2w, FLAIR, T1w, 7T, ULF, PET, CT)" },
 	{ "mindsnap",     "104-class Desikan-Killiany cortical and subcortical parcellation" },
 	{ "mindmap-fast", "Fast lightweight 18-class segmentation" },
 };

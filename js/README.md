@@ -35,7 +35,7 @@ const { image, backend, elapsedMs } = await segment(input, {
 | --- | --- | --- |
 | `'mindgrab'` | Modality-agnostic skull stripping (T1, T2, FLAIR, DWI, CT, etc.) | input image with non-brain voxels floored (optional binary `mask`) |
 | `'mindmap'` | Primary 18-class cortical and subcortical segmentation (3D T1w) | label volume (or tissue fractions via `segmentTissues`) |
-| `'mindmap-omni'` | Contrast-agnostic 18-class segmentation (T2w, FLAIR, T1w, PDw, ULF 64 mT, FDG-PET) | label volume |
+| `'mindmap-omni'` | Contrast-agnostic 18-class segmentation (T2w, FLAIR, T1w, PDw, 7T, ULF 64 mT, FDG-PET, CT with auto-Cormack) | label volume |
 | `'mindsnap'` | 104-class Desikan-Killiany cortical + subcortical parcellation | label volume |
 | `'mindmap-fast'` | Fast lightweight 18-class cortical and subcortical segmentation (`'16chan18cls'` alias) | label volume |
 
@@ -45,10 +45,15 @@ ready for viewers such as NiiVue.
 `mindmap`, `mindmap-omni`, `mindmap-fast`, and `mindsnap` apply class-aware
 connected-component cleanup with neighboring-label refill by default. Pass
 `{ legacyCleanup: true }` for the original whole-brain-only 26-connected
-cleanup. Categorical outputs reslice to the native input grid via midpoint
-majority voting; masks use nearest-neighbor resampling; continuous tissue maps
-use trilinear resampling. Invalid, empty, or severely fragmented categorical
-outputs fail explicitly with `inference-failed`.
+cleanup. `mindmap-omni` automatically detects raw Hounsfield-unit CT volumes
+and applies the Hounsfield-to-Cormack intensity transform without requiring
+`{ ct: true }` (while never double-transforming already-Cormack or pre-conformed
+CTs or MRI/PET scans). Categorical outputs reslice to the native input grid via
+streaming 2x2x2 trilinear one-hot label voting on isotropic and sub-millimeter
+grids (`<= 1.5 mm` step) and midpoint majority voting on thick slices; masks use
+nearest-neighbor resampling; continuous tissue maps use trilinear resampling.
+Invalid, empty, or severely fragmented categorical outputs fail explicitly with
+`inference-failed`.
 
 ## Continuous tissue maps (experimental)
 
@@ -78,8 +83,8 @@ ran in `result.backend`, and throws `no-webgpu` if none are available. Every
 output NIfTI-1 file stamps provenance into its 80-byte `descrip` header as
 `brainchop <version> <model>/<sha256[:8]> <backend>[ <mode>]` (where
 `<sha256[:8]>` is the first 8 hex characters of the `model.bin` SHA-256 digest,
-e.g. `brainchop 1.1.2 mindmap/58006d19 webgpu` or
-`brainchop 1.1.2 mindmap/58006d19 webgpu pve`). Software rasterisers
+e.g. `brainchop 1.1.4 mindmap/58006d19 webgpu` or
+`brainchop 1.1.4 mindmap/58006d19 webgpu pve`). Software rasterisers
 (SwiftShader, llvmpipe, lavapipe, WARP, fallback adapters) are never selected
 automatically.
 
@@ -143,7 +148,7 @@ segment(input: ArrayBuffer | ArrayBufferView, options: SegmentOptions)
 | Option | Models | Meaning |
 | --- | --- | --- |
 | `model` | all | **required**: `'mindgrab'`, `'mindmap'`, `'mindmap-omni'`, `'mindsnap'`, `'mindmap-fast'` (or alias `'16chan18cls'`) |
-| `ct` | all | input is CT; convert Hounsfield to Cormack units |
+| `ct` | all | input is CT; convert Hounsfield to Cormack units (auto-detected for raw-HU CT in `mindmap-omni`) |
 | `comply` | all | insert the compliance transform before conform |
 | `saveConform` | label/PVE models | return the conformed 256³ volume instead of reslicing to the input grid |
 | `legacyCleanup` | label models | restore whole-brain 26-connected cleanup without per-class refill |
