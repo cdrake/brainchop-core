@@ -2,6 +2,15 @@
 
 All notable changes to BrainChop Core are documented in this file.
 
+## [1.1.5] - 2026-11-30
+
+Hardens the WebGL2 browser fallback against OS GPU hangcheck watchdogs (`GL_CONTEXT_LOST` `0x0507`) on integrated GPUs such as Intel UHD 620 in Firefox (Linux and macOS), and adds automatic runtime fallback from WebGL2 to threaded WASM CPU under `backend: 'auto'` on cross-origin-isolated pages.
+
+### WebGL2 & Browser Resilience (`C` & `@brainchop/core`)
+- **Adaptive WebGL2 GPU Pacing (`#10`):** `src/backend_webgl2.c` calibrates GPU burst pacing on layer 1 (~180 ms chunks on slow iGPUs, single per-layer drain on fast GPUs with ~0.5% measured overhead in Firefox on Apple M1) and `src/webgl2_pve.h` paces PVE prior stages every 64 slices, preventing un-flushed 25-layer bursts from tripping Linux `i915`, macOS, or Windows TDR GPU watchdogs.
+- **Linux/Mesa `0x0507` Context-Loss Detection & Masked Software-Rasteriser Guard (`#10`):** Recognizes OpenGL ES 3.2 / Mesa `GL_CONTEXT_LOST` (`0x0507`) alongside `GL_CONTEXT_LOST_WEBGL` (`0x9242`), checks `emscripten_is_webgl_context_lost()` in `gl_failed()`, detects context-loss logs in `js/src/run.ts` before Firefox flips `gl.isContextLost()`, aborts early if a masked software rasteriser crawls past layer 1's calibration guard, and recognizes Firefox's `, or similar` spoofed GPU strings as masked in `detectV4Platform()`.
+- **Automatic `webgl2 → cpu` Runtime Fallback (`#10`):** Under `backend: 'auto'`, `@brainchop/core` catches WebGL2 runtime failures (context loss, VRAM OOM, slow-software abort, init stall), releases the GL context, marks WebGL2 unhealthy for the session until `disposeWorker()`, and completes transparently on threaded WASM CPU when cross-origin isolated. Explicit `backend: 'webgl2'` and bad/empty input errors still throw without silent fallback.
+
 ## [1.1.4] - 2026-11-27
 
 Replaces nearest-neighbor native label reslicing on thin/isotropic grids with streaming 2×2×2 fixed-point trilinear one-hot label voting (eliminating cortical Moiré terraces and 1-voxel spikes on oblique scans with zero extra volume RAM) and accelerates ARM64 CPU Turbo via whole-row SME convolutions and NEON double-precision block moments.
