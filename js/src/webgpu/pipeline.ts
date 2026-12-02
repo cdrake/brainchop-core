@@ -39,6 +39,7 @@ import {
   formatV4PlanDiagnostic,
 } from './gpu-compatibility.js'
 import { setupNet, releaseV4Workspace, type V4ExecuteFn } from './meshnet_fast_v4_runner.js'
+import { CorrectionSession, type FinalLayerState } from './correction.js'
 
 /** Set by esbuild from js/package.json; falls back when run unbundled in tests. */
 declare const __BC_VERSION__: string | undefined
@@ -360,6 +361,8 @@ export interface WebGpuSegmentRequest {
   timeoutMs?: number
   webgpuMode?: WebGpuMode
   disableSubgroups?: boolean
+  /** MindGrab only: keep the final layer's state and return a pen-correction session. */
+  correction?: boolean
   onLog?: (line: string) => void
   onProgress?: (event: ProgressEvent) => void
 }
@@ -367,6 +370,7 @@ export interface WebGpuSegmentRequest {
 export interface WebGpuSegmentResult {
   image: Uint8Array
   mask?: Uint8Array
+  correction?: CorrectionSession
   elapsedMs: number
 }
 
@@ -387,6 +391,7 @@ async function runV4Inference(params: {
   normRange: number
   normClamp: boolean
   tissueMode: boolean
+  captureFinalLayer?: boolean
   device?: GPUDevice
   webgpuMode?: WebGpuMode
   disableSubgroups?: boolean
@@ -404,6 +409,7 @@ async function runV4Inference(params: {
     normRange,
     normClamp,
     tissueMode,
+    captureFinalLayer,
     device: callerDevice,
     webgpuMode,
     disableSubgroups,
@@ -458,6 +464,7 @@ async function runV4Inference(params: {
           normOffset,
           normRange,
           normClamp,
+          captureFinalLayer: Boolean(captureFinalLayer),
           onProgress: (frac: number, stage: string) => {
             const clamped = Math.max(0, Math.min(1, Number(frac) || 0))
             const m = typeof stage === 'string' ? /^Layer (\d+)\/(\d+)$/.exec(stage) : null
@@ -720,8 +727,10 @@ export async function runWebGpuSegment(request: WebGpuSegmentRequest): Promise<W
     normRange,
     normClamp,
     tissueMode: false,
+    captureFinalLayer: Boolean(request.correction),
     device: request.device,
-    webgpuMode: request.webgpuMode,
+    // The correction state is captured from the standard layout; low-memory has no single resident y8.
+    webgpuMode: request.correction && (!request.webgpuMode || request.webgpuMode === 'auto') ? 'standard' : request.webgpuMode,
     disableSubgroups: request.disableSubgroups,
     timeoutMs: limit,
     log,
@@ -757,8 +766,31 @@ export async function runWebGpuSegment(request: WebGpuSegmentRequest): Promise<W
         throw new BrainchopError('inference-failed', msg, log)
       }
 
+      const preCleanup = request.correction ? rawLabels.slice() : null
+
       // 26-connected binary LCC (matches src/brainchopc.c:628)
       largestBinaryComponent26(rawLabels, CONFORM_SHAPE, true)
+
+      let correction: CorrectionSession | undefined
+      if (request.correction) {
+        const state = (outputs as unknown as { finalLayer?: FinalLayerState }).finalLayer
+        if (!state) {
+          const msg = 'brainchop-core: pen correction needs the standard WebGPU layout, but this device ran the low-memory layout'
+          record(msg)
+          throw new BrainchopError('unsupported-option', msg, log)
+        }
+        correction = new CorrectionSession({
+          state,
+          rawLabels: preCleanup!,
+          mask: rawLabels.slice(),
+          conformedImg,
+          conformedAffine: conformed.affine,
+          origHeader: orig.header,
+          origDims,
+        })
+        const check = correction.selfCheck(7)
+        record(`[correction] feature decode reproduces engine labels at ${check.checked - check.disagree}/${check.checked} sampled voxels`)
+      }
 
       // Optional Euclidean border dilation in mm (matches src/brainchopc.c:633-639)
       if (request.borderMm && request.borderMm > 0) {
@@ -823,7 +855,7 @@ export async function runWebGpuSegment(request: WebGpuSegmentRequest): Promise<W
 
       const elapsedMs = performance.now() - started
       reportProgress('complete', 1.0, { message: 'Done' })
-      return { image: imageBytes, mask: maskBytes, elapsedMs }
+      return { image: imageBytes, mask: maskBytes, correction, elapsedMs }
     }
 
     // Categorical label models (mindmap-fast / 16chan18cls, mindmap, mindsnap)

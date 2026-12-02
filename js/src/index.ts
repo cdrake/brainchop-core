@@ -26,6 +26,8 @@ import type {
 } from './types.js'
 
 export { BrainchopError } from './error.js'
+export { CorrectionSession } from './webgpu/correction.js'
+export type { CorrectionStroke, CorrectionUpdateOptions, CorrectionUpdateResult, FinalLayerState } from './webgpu/correction.js'
 export type { BrainchopErrorCode } from './error.js'
 export {
   checkSupport,
@@ -553,6 +555,18 @@ async function segmentInternal(
     args.push('--pve')
   }
 
+  if (options.correction) {
+    if (canonicalModelName(options.model) !== 'mindgrab')
+      reject(options.model, 'correction', 'pen correction is available for mindgrab only')
+    if (options.worker)
+      throw new BrainchopError('unsupported-option',
+        'correction cannot run in a worker: the session holds the final layer on the calling thread')
+    if (options.borderMm)
+      throw new BrainchopError('unsupported-option', 'correction cannot be combined with borderMm')
+    if (options.backend && options.backend !== 'auto' && options.backend !== 'webgpu')
+      throw new BrainchopError('unsupported-option', 'correction needs the webgpu backend')
+  }
+
   if (options.worker && (options.device || options.glContext))
     throw new BrainchopError('unsupported-option',
       'worker cannot be combined with device or glContext: a GPUDevice and a ' +
@@ -606,6 +620,7 @@ async function segmentInternal(
       timeoutMs: options.timeoutMs,
       webgpuMode: options.webgpuMode,
       disableSubgroups: options.disableSubgroups,
+      correction: options.correction,
       onLog: options.onLog,
       onProgress: options.onProgress,
     }
@@ -634,6 +649,7 @@ async function segmentInternal(
         ranInWorker: false,
       }
       if (res.mask) segmented.mask = await pack(res.mask)
+      if (res.correction) segmented.correction = res.correction
       return segmented
     } catch (err) {
       if (isAuto && isWebGpuRuntimeFailure(err)) {
@@ -669,6 +685,9 @@ async function segmentInternal(
       }
     }
   }
+
+  if (options.correction)
+    throw new BrainchopError('no-webgpu', 'correction needs WebGPU, and this browser fell back to another backend')
 
   // --- WebGL2 / CPU WASM fallback paths ------------------------------------
   const runWasm = async (

@@ -159,6 +159,13 @@ export interface SegmentOptions {
    * except `cpu` (and `auto` inside a worker), which gets 900000.
    */
   timeoutMs?: number
+  /**
+   * MindGrab on WebGPU only: keep the final layer's state and return a
+   * `CorrectionSession` in `correction`, which refits the classifier from pen
+   * strokes without re-running the network. Needs about 300 MB of host memory.
+   * Incompatible with `worker` and `borderMm`.
+   */
+  correction?: boolean
   /** Receives diagnostic log lines as they are produced. */
   onLog?: (line: string) => void
   /** Receives monotonic progress updates across pipeline stages and V4 layers. */
@@ -170,6 +177,8 @@ export interface SegmentResult {
   image: ArrayBuffer
   /** The binary brain mask, present only when `mask` was requested. */
   mask?: ArrayBuffer
+  /** Pen-correction session, present only when `correction` was requested. */
+  correction?: import('./webgpu/correction.js').CorrectionSession
   /** Milliseconds spent inside the segmentation pipeline. */
   elapsedMs: number
   /** Which backend actually ran, which matters when `backend` was `auto`. */
