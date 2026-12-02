@@ -1,11 +1,11 @@
 // MindGrab pen-correction demo for @brainchop/core.
 // From js/: npm run build:webgpu && npm run demo, then serve js/ (for example `npx serve .`) and open /demo/pen-correct/.
-import { segment } from '../../dist/mindgrab.js'
+import { segment, CorrectionSession } from '../../dist/mindgrab.js'
 import { Niivue, NVImage } from '@niivue/niivue'
 
 const $ = (id) => document.getElementById(id)
 const PEN_BRAIN = 2, PEN_NOT = 1                // NiiVue drawing palette: 1 red, 2 green
-const state = { nv: null, input: null, name: '', session: null, strokes: [], lastBitmap: null, ras2nat: null, busy: false }
+const state = { nv: null, input: null, name: '', session: null, strokes: [], lastBitmap: null, ras2nat: null, busy: false, refBytes: null, refName: '', ref: null }
 
 const setStatus = (msg, cls = '') => { const s = $('status'); s.textContent = msg; s.className = 'status ' + cls }
 const setBar = (f) => { $('bar').style.width = (Math.max(0, Math.min(1, f)) * 100).toFixed(1) + '%' }
@@ -18,6 +18,11 @@ async function initViewer() {
   await state.nv.attachTo('gl')
   state.nv.setSliceType(state.nv.sliceTypeMultiplanar)
   state.nv.setDrawOpacity(0.75)
+  // Disagreement with the hand label: 1 = extra (MindGrab says brain, label says not) magenta, 2 = missing yellow.
+  state.nv.addColormap('handlabel-diff', {
+    R: [0, 0, 255, 255, 255, 255], G: [0, 0, 0, 0, 215, 215], B: [0, 0, 255, 255, 0, 0],
+    A: [0, 0, 255, 255, 255, 255], I: [0, 63, 64, 191, 192, 255],
+  })
 }
 
 async function show(volBytes, name, mask) {
@@ -26,22 +31,49 @@ async function show(volBytes, name, mask) {
   nv.addVolume(await NVImage.loadFromUrl({ url: volBytes.slice().buffer, name }))
   if (mask) await showMask(mask)
 }
+async function overlay(data, name, colormap, opacity, calMin, calMax) {
+  const nv = state.nv, base = nv.volumes[0]
+  const bytes = await NVImage.createNiftiArray([256, 256, 256], [1, 1, 1], Array.from(base.hdr.affine.flat()), 2, data)
+  const ov = await NVImage.loadFromUrl({ url: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), name, colormap, opacity })
+  ov.cal_min = calMin; ov.cal_max = calMax
+  nv.addVolume(ov)
+}
 async function showMask(mask) {
   // mask: Uint8Array in the conformed grid, drawn on top of the conformed volume (same affine).
   const nv = state.nv
   for (let i = nv.volumes.length - 1; i >= 1; i--) nv.removeVolume(nv.volumes[i])
-  const base = nv.volumes[0]
-  const bytes = await NVImage.createNiftiArray([256, 256, 256], [1, 1, 1], Array.from(base.hdr.affine.flat()), 2, mask)
-  const ov = await NVImage.loadFromUrl({ url: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), name: 'mask.nii', colormap: 'blue', opacity: Number($('opacity').value) })
-  ov.cal_min = 0.5; ov.cal_max = 1
-  nv.addVolume(ov)
+  const showDiff = state.ref && $('show-diff').checked
+  await overlay(mask, 'mask.nii', 'blue', Number($('opacity').value) * (showDiff ? 0.5 : 1), 0.5, 1)
+  if (showDiff) {
+    const diff = new Uint8Array(mask.length)
+    for (let v = 0; v < mask.length; v++) if (mask[v] !== state.ref[v]) diff[v] = mask[v] ? 1 : 2
+    await overlay(diff, 'diff.nii', 'handlabel-diff', 0.9, 0, 2)   // 1 -> magenta, 2 -> yellow on the colormap above
+  }
+  updateRefStats(mask)
+}
+
+function updateRefStats(mask) {
+  if (!state.ref || !state.session) { $('r-ref').textContent = '—'; return }
+  const o = CorrectionSession.dice(state.session.originalMask, state.ref)
+  const c = CorrectionSession.dice(mask, state.ref)
+  $('r-ref').textContent = `${(100 * o.dice).toFixed(2)}% → ${(100 * c.dice).toFixed(2)}%`
+  $('r-wrong').textContent = `${c.differ.toLocaleString()} (${c.extra.toLocaleString()} extra, ${c.missing.toLocaleString()} missing)`
+}
+
+async function loadReference() {
+  if (!state.session || !state.refBytes) return
+  state.ref = await state.session.conformReference(state.refBytes)
+  $('refinfo').textContent = state.refName
+  $('show-diff').disabled = false; $('show-diff').checked = true
+  await showMask(state.session.currentMask)
 }
 
 async function openBytes(bytes, name) {
   state.input = bytes; state.name = name; state.session = null
   setPenUI(false)
   await show(bytes, name)
-  for (const id of ['r-infer', 'r-check', 'r-vol', 'r-strokes', 'r-update', 'r-changed']) $(id).textContent = '—'
+  for (const id of ['r-infer', 'r-check', 'r-vol', 'r-strokes', 'r-update', 'r-changed', 'r-ref', 'r-wrong']) $(id).textContent = '—'
+  state.ref = null; $('show-diff').disabled = true
   $('run').disabled = false
   setStatus('Ready. Press Skull-strip.', 'ok')
 }
@@ -65,7 +97,8 @@ async function run() {
     $('r-vol').textContent = (count(s.originalMask) / 1000).toFixed(1) + ' mL'
     $('r-strokes').textContent = '0'; $('r-update').textContent = '—'; $('r-changed').textContent = '0 voxels'
     setPenUI(true); setBar(1)
-    setStatus('Done. Pick a pen and paint over a mistake.', 'ok')
+    if (state.refBytes) await loadReference()
+    setStatus(state.ref ? 'Done. Yellow is brain MindGrab missed, magenta is extra. Paint over them.' : 'Done. Pick a pen and paint over a mistake.', 'ok')
   } catch (e) {
     console.error(e); setStatus('Skull-strip failed: ' + (e.message || e), 'err')
   } finally { state.busy = false; $('run').disabled = !state.input }
@@ -100,7 +133,7 @@ async function update() {
     collectNewStrokes()
     if (!state.strokes.length) { setStatus('Paint over a mistake first, using the Brain or Not brain pen.', 'err'); return }
     setStatus('Refitting the final layer…'); await tick()
-    const r = s.update(state.strokes, { scope: $('scope-local').checked ? 'local' : 'everywhere' })
+    const r = s.update(state.strokes, { scope: $('scope-local').checked ? 'local' : 'everywhere', confirmUnpainted: $('confirm').checked, anchorWeight: Number($('strength').value) })
     await showMask($('show-orig').checked ? s.originalMask : r.mask)
     $('r-vol').textContent = (count(r.mask) / 1000).toFixed(1) + ' mL'
     $('r-strokes').textContent = `${r.paintedVoxels.toLocaleString()} painted, ${r.confirmedVoxels.toLocaleString()} confirmed`
@@ -149,10 +182,19 @@ const currentPen = () => ($('pen-add').getAttribute('aria-pressed') === 'true' ?
 async function openFile(f) {
   if (!f || state.busy) return
   $('fileinfo').textContent = `${f.name} (${(f.size / 1e6).toFixed(1)} MB, stays on this device)`
+  state.refBytes = null; $('refinfo').textContent = 'None. Open one to compare and to see where MindGrab disagrees.'
   try { await openBytes(new Uint8Array(await f.arrayBuffer()), f.name) } catch (e) { setStatus(`Could not read ${f.name}: ${e.message}`, 'err') }
 }
 
 $('file').addEventListener('change', (e) => openFile(e.target.files[0]))
+$('reffile').addEventListener('change', async (e) => {
+  const f = e.target.files[0]
+  if (!f) return
+  state.refBytes = new Uint8Array(await f.arrayBuffer()); state.refName = f.name
+  $('refinfo').textContent = f.name + (state.session ? '' : ' (applied after Skull-strip)')
+  try { await loadReference() } catch (err) { setStatus('Could not read the hand label: ' + err.message, 'err') }
+})
+$('show-diff').addEventListener('change', () => { const s = state.session; if (s) showMask($('show-orig').checked ? s.originalMask : s.currentMask) })
 $('run').addEventListener('click', run)
 $('update').addEventListener('click', update)
 $('undo').addEventListener('click', () => state.nv?.drawUndo())
@@ -177,10 +219,11 @@ viewer.addEventListener('drop', (e) => { e.preventDefault(); openFile(e.dataTran
 if (window.PEN_SAMPLE) {
   $('sample').hidden = false
   $('sample').addEventListener('click', async () => {
-    const { url, file, label } = window.PEN_SAMPLE
+    const { url, file, label, maskUrl, maskFile } = window.PEN_SAMPLE
     $('fileinfo').textContent = label || file
     try {
       setStatus('Loading sample…')
+      if (maskUrl) { state.refBytes = new Uint8Array(await (await fetch(maskUrl)).arrayBuffer()); state.refName = maskFile || 'hand label'; $('refinfo').textContent = state.refName + ' (applied after Skull-strip)' }
       await openBytes(new Uint8Array(await (await fetch(url)).arrayBuffer()), file)
     } catch (e) { setStatus('Could not load the sample: ' + e.message, 'err') }
   })
