@@ -184,8 +184,9 @@ Unpainted voxels near each stroke on the slice it was drawn on count as
 "correct as shown", and a sample of far-away voxels is held to the original
 prediction. `scope: 'local'` (default) applies the update within 25 mm of the
 strokes; `'everywhere'` applies it to the whole volume. The session holds about
-300 MB. A runnable demo is in `demo/pen-correct/` (build, then serve this folder
-and open `/demo/pen-correct/`).
+300 MB. A runnable demo is in `demo/pen-correct/`: run `npm run build:webgpu`
+and `npm run demo`, serve this folder (for example `npx serve .`) and open
+`/demo/pen-correct/`.
 
 ### Bundlers & per-model subpaths
 
