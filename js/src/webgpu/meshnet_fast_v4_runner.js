@@ -5840,9 +5840,9 @@ async function setupNetInner(device, safetensorBytes, callbackUI, modelEntry = {
       act8_1: mkWs(splitHalves ? actBytes : 16, S | CD | CS),
       y8_0: mkWs(y8Bytes, S | CD | CS),
       y8_1: mkWs(splitHalves ? y8Bytes : 16, S | CD | CS),
-      momMainBuf: mkWs(momMainBytes, S),
+      momMainBuf: mkWs(momMainBytes, S | CS),
       momExtBuf: mkWs(momExtBytes, S),
-      momStatsBuf: mkWs(momStatsBytes, S),
+      momStatsBuf: mkWs(momStatsBytes, S | CS),
       labels8Buf: mkWs(outBufBytes, S | CD | CS),
       readbackBuf: mkWs(outBufBytes, GPUBufferUsage.MAP_READ | CD),
     };
@@ -6064,7 +6064,7 @@ async function setupNetInner(device, safetensorBytes, callbackUI, modelEntry = {
   const prepTmpF32 = new Float32Array(prepTmpU32.buffer);
   const u4Tmp = new Uint32Array(4);
 
-  async function execute(volume, ioOpts) {
+  async function executeCore(volume, ioOpts) {
     if (volume.length !== nvox) {
       throw new Error(`meshnet_fast_v4 expected ${nvox} voxels, got ${volume.length}`);
     }
@@ -6080,6 +6080,7 @@ async function setupNetInner(device, safetensorBytes, callbackUI, modelEntry = {
     const info = prepRes.info;
 
     const schedule = computeConeSchedule(headRowHost, info, d.dilations, useCone);
+    lastSchedule = schedule;
     let execMode = plan.execMode === 'calibrate' && device.__v4WinCalibrated
       ? (device.__v4WinFast ? 'pipelined' : 'paced')
       : plan.execMode;
@@ -6552,6 +6553,64 @@ async function setupNetInner(device, safetensorBytes, callbackUI, modelEntry = {
       paced: execMode === 'paced',
       onProgress,
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Final-layer capture (opt-in via ioOpts.captureFinalLayer; standard layout).
+  // After classify, the last hidden layer's 8-bit pre-norm output (y8), its
+  // per-128-voxel block ranges (mom_main) and the GroupNorm scale/shift
+  // (mom_stats) are still resident. Copying them out lets the caller recompute
+  // the classifier's exact input features at any voxel on the CPU, for example
+  // to refit the classifier from user corrections without re-running the
+  // network. About 300 MB for 16-channel models.
+  // ---------------------------------------------------------------------------
+  let lastSchedule = null;
+  async function captureFinalLayer() {
+    const MR = GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST;
+    const parts = [['y8_0', y8_0, y8Bytes], ['momMain', momMainBuf, momMainBytes], ['momStats', momStatsBuf, momStatsBytes]];
+    if (splitHalves) parts.splice(1, 0, ['y8_1', y8_1, y8Bytes]);
+    const enc = device.createCommandEncoder();
+    const staged = parts.map(([name, buf, size]) => {
+      const st = device.createBuffer({ size, usage: MR });
+      enc.copyBufferToBuffer(buf, 0, st, 0, size);
+      return [name, st];
+    });
+    device.queue.submit([enc.finish()]);
+    const raw = {};
+    for (const [name, st] of staged) {
+      await st.mapAsync(GPUMapMode.READ);
+      raw[name] = st.getMappedRange().slice(0);
+      st.unmap();
+      st.destroy();
+    }
+    const clsK4 = packed.clsK4;
+    const clsW = new Float32Array(d.nclass * d.chan);
+    const clsBase = packed.clsVec4Off * 4;
+    for (let c = 0; c < d.chan; c++) {
+      for (let k = 0; k < d.nclass; k++) clsW[k * d.chan + c] = packed.wF32[clsBase + c * clsK4 * 4 + k];
+    }
+    const sched = lastSchedule;
+    return {
+      layout: 'std',
+      chan: d.chan,
+      cs: d.cs,
+      csHalf,
+      splitHalves,
+      rowStrideY: csHalf * X4_VALID,
+      x4Valid: X4_VALID,
+      activation: d.activation,
+      nclass: d.nclass,
+      y8: [new Uint32Array(raw.y8_0), splitHalves ? new Uint32Array(raw.y8_1) : null],
+      momMain: new Float32Array(raw.momMain),
+      momStats: new Float32Array(raw.momStats),
+      classifier: { w: clsW, b: Float32Array.from(packed.qmetaF32.subarray(packed.clsBiasOff, packed.clsBiasOff + d.nclass)) },
+      clsStrips: sched && sched.clsSkipped ? Uint32Array.from(sched.clsStrips) : null,
+    };
+  }
+  async function execute(volume, ioOpts) {
+    const out = await executeCore(volume, ioOpts);
+    if (ioOpts?.captureFinalLayer) out.finalLayer = await captureFinalLayer();
+    return out;
   }
 
   ioCtl.warmupIoPipelines();

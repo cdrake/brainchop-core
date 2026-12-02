@@ -159,8 +159,33 @@ segment(input: ArrayBuffer | ArrayBufferView, options: SegmentOptions)
 | `timeoutMs` | all | inference limit (default 120000; 900000 for `cpu` or `auto` in a worker) |
 | `onLog` | all | receives diagnostic log lines |
 | `onProgress` | all | receives monotonic `{ stage, progress, layer?, totalLayers?, message? }` updates |
+| `correction` | `mindgrab` | WebGPU, `worker: false` only: return a pen-correction session in `result.correction` (see below) |
 
 Output is in the **input image's own space by default** for every model.
+
+### Pen correction (experimental)
+
+With `correction: true`, MindGrab keeps its final layer's state and returns a
+`CorrectionSession`. A user paints over mistakes, and `update()` refits only the
+final classifier (15 weights plus a bias) from the strokes, then recomputes the
+mask in about a second without re-running the network:
+
+```js
+const res = await segment(input, { model: 'mindgrab', correction: true, worker: false })
+const s = res.correction
+// voxels: flat indices into the conformed 256^3 grid, v = i + 256*j + 65536*k
+const r = s.update([{ voxels: paintedVoxels, label: 0 }], { scope: 'local' })   // 0 = not brain, 1 = brain
+r.mask            // corrected mask, conformed grid
+s.nativeMask()    // corrected mask as a NIfTI in the input image's grid
+s.conformedImage() // the conformed volume the strokes refer to, for display
+```
+
+Unpainted voxels near each stroke on the slice it was drawn on count as
+"correct as shown", and a sample of far-away voxels is held to the original
+prediction. `scope: 'local'` (default) applies the update within 25 mm of the
+strokes; `'everywhere'` applies it to the whole volume. The session holds about
+300 MB. A runnable demo is in `demo/pen-correct/` (build, then serve this folder
+and open `/demo/pen-correct/`).
 
 ### Bundlers & per-model subpaths
 
@@ -194,6 +219,7 @@ npm install
 npm run build:webgpu                 # stage models/*.bin, emit types, bundle (no emcc needed)
 npm run makeWasm && npm run build    # full build including WebGL2 + CPU WASM fallbacks (needs emcc)
 npm run test:unit                    # Node unit tests
+node --test test/correction.test.mjs # pen-correction session (after build:webgpu)
 npm test                             # real-browser end-to-end tests
 ```
 

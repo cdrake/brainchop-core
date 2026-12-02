@@ -9,9 +9,11 @@ export interface V4ExecuteFn {
       normOffset?: number
       normRange?: number
       normClamp?: boolean
+      /** Standard layout only: attach the final hidden layer's resident state as `finalLayer`. */
+      captureFinalLayer?: boolean
       onProgress?: (frac: number, stage: string) => void
     },
-  ): Promise<Array<Uint8Array | Float32Array>>
+  ): Promise<Array<Uint8Array | Float32Array> & { finalLayer?: import('./correction.js').FinalLayerState }>
   dispose: (opts?: { keepSharedWorkspace?: boolean }) => void
   gpuBytes: () => number
   __v4Plan: () => V4ExecutionPlan

@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MindGrab Pen Correct</title>
+<style>
+/* Large viewer on the left, a narrow correction panel on the right; stacks on phones. */
+:root {
+  --bg: #f3f4f6; --panel: #ffffff; --ink: #16191f; --muted: #5b6270; --line: #d9dde3;
+  --accent: #0b6e8a; --accent-ink: #ffffff; --ok: #1d7a46; --err: #b3261e; --track: #e6e9ee;
+  --add: #2fbf4a; --remove: #e5312e; --mask: #3f7fff;
+  --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #0f1216; --panel: #171b21; --ink: #e7eaee; --muted: #9aa3b0; --line: #2a313a;
+  --accent: #4fb3cf; --accent-ink: #06222b; --ok: #5cc98a; --err: #ff8a80; --track: #232a33; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #0f1216; --panel: #171b21; --ink: #e7eaee; --muted: #9aa3b0; --line: #2a313a;
+  --accent: #4fb3cf; --accent-ink: #06222b; --ok: #5cc98a; --err: #ff8a80; --track: #232a33; color-scheme: dark }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--ink); font: 14px/1.45 var(--sans); box-sizing: border-box;
+  padding: 14px max(16px, env(safe-area-inset-right, 0px)) 14px max(16px, env(safe-area-inset-left, 0px)); }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; margin-bottom: 12px; }
+h1 { font-size: 20px; font-weight: 600; margin: 0; }
+.sub { color: var(--muted); font-size: 13px; }
+.wrap { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 14px; height: calc(100% - 52px); min-height: 560px; }
+@media (max-width: 860px) { .wrap { grid-template-columns: minmax(0, 1fr); height: auto; } .viewer { height: 62vh; min-height: 360px; } }
+.viewer { position: relative; background: #000; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; min-width: 0; }
+.viewer canvas { width: 100%; height: 100%; display: block; }
+.viewbar { position: absolute; left: 10px; bottom: 10px; display: flex; flex-wrap: wrap; gap: 4px; }
+.viewbar button { font: 500 12px var(--sans); color: #e7eaee; background: rgba(20,24,30,0.78); border: 1px solid rgba(255,255,255,0.18); border-radius: 5px; padding: 4px 8px; cursor: pointer; }
+.viewbar button[aria-pressed="true"] { background: #0b6e8a; border-color: #4fb3cf; }
+aside { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; display: flex; flex-direction: column; gap: 16px; overflow-y: auto; min-width: 0; }
+section { display: flex; flex-direction: column; gap: 8px; }
+h2 { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 0; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.btn { font: 500 13px var(--sans); border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 6px; padding: 7px 12px; cursor: pointer; }
+.btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn:focus-visible, .seg button:focus-visible, .viewbar button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.seg { display: grid; grid-template-columns: repeat(3, 1fr); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.seg button { font: 500 13px var(--sans); background: var(--panel); color: var(--ink); border: 0; border-right: 1px solid var(--line); padding: 7px 4px; cursor: pointer; display: flex; gap: 6px; align-items: center; justify-content: center; }
+.seg button:last-child { border-right: 0; }
+.seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
+.file { font-size: 12px; color: var(--muted); }
+.progress { height: 6px; background: var(--track); border-radius: 3px; overflow: hidden; }
+.progress > div { height: 100%; width: 0; background: var(--accent); transition: width 0.15s; }
+.status { font-size: 13px; min-height: 1.4em; }
+.status.err { color: var(--err); } .status.ok { color: var(--ok); }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 0; font-size: 13px; }
+dt { color: var(--muted); }
+dd { margin: 0; font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; overflow-wrap: anywhere; }
+.note { font-size: 12px; color: var(--muted); margin: 0; }
+.steps { margin: 0; padding-left: 18px; font-size: 13px; display: grid; gap: 4px; }
+input[type=range] { width: 100%; accent-color: var(--accent); }
+.sw { display: inline-block; width: 11px; height: 11px; border-radius: 3px; flex: none; }
+.legend { font-size: 12px; display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--muted); }
+.legend span { display: inline-flex; gap: 5px; align-items: center; }
+details summary { cursor: pointer; font-size: 13px; }
+pre.log { font: 10px/1.3 var(--mono); white-space: pre-wrap; margin: 6px 0 0; max-height: 220px; overflow: auto; }
+@media (prefers-reduced-motion: reduce) { .progress > div { transition: none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>MindGrab Pen Correct</h1>
+  <span class="sub">Skull-strip with @brainchop/core, paint over mistakes, and refit the model's final layer from your strokes. Scans stay on this device.</span>
+</header>
+
+<div class="wrap">
+  <div class="viewer" id="viewer">
+    <canvas id="gl"></canvas>
+    <div class="viewbar" role="group" aria-label="View">
+      <button data-view="3" aria-pressed="true">Multiplanar</button>
+      <button data-view="0" aria-pressed="false">Axial</button>
+      <button data-view="1" aria-pressed="false">Coronal</button>
+      <button data-view="2" aria-pressed="false">Sagittal</button>
+    </div>
+  </div>
+
+  <aside>
+    <section>
+      <h2>1 · Scan</h2>
+      <div class="row">
+        <label class="btn" for="file">Open NIfTI…</label>
+        <input id="file" type="file" accept=".nii,.nii.gz,.gz" hidden>
+        <button class="btn" id="sample" hidden>Load sample</button>
+        <button class="btn primary" id="run" disabled>Skull-strip</button>
+      </div>
+      <div class="file" id="fileinfo">Open a NIfTI file, or drop one on the viewer.</div>
+      <div class="progress" aria-hidden="true"><div id="bar"></div></div>
+      <div class="status" id="status" role="status">Starting…</div>
+    </section>
+
+    <section>
+      <h2>2 · Correct</h2>
+      <div class="seg" role="group" aria-label="Pen">
+        <button id="pen-off" aria-pressed="true">Navigate</button>
+        <button id="pen-add" aria-pressed="false" disabled><i class="sw" style="background:var(--add)"></i>Brain</button>
+        <button id="pen-remove" aria-pressed="false" disabled><i class="sw" style="background:var(--remove)"></i>Not brain</button>
+      </div>
+      <label class="row" for="pensize" style="justify-content:space-between">Pen size <span id="pensize-v" style="font-family:var(--mono);font-size:12px">5</span></label>
+      <input id="pensize" type="range" min="1" max="15" step="2" value="5">
+      <label class="row"><input type="checkbox" id="filled"> Fill closed outlines</label>
+      <div class="row">
+        <button class="btn primary" id="update" disabled>Update model</button>
+        <button class="btn" id="undo" disabled>Undo stroke</button>
+        <button class="btn" id="reset" disabled>Start over</button>
+      </div>
+      <fieldset style="border:0;padding:0;margin:0;display:grid;gap:4px">
+        <legend class="note" style="margin-bottom:4px">Apply the updated model</legend>
+        <label><input type="radio" name="scope" id="scope-local" value="local" checked> Near my strokes (within 25 mm)</label>
+        <label><input type="radio" name="scope" id="scope-all" value="everywhere"> Everywhere</label>
+      </fieldset>
+      <ol class="steps">
+        <li>Pick a pen and paint over a mistake on one slice. You don't need to trace every slice.</li>
+        <li>Press <b>Update model</b>. The final layer is refit to your strokes and the mask is recomputed.</li>
+        <li>Check neighboring slices, then add strokes where it is still wrong.</li>
+      </ol>
+      <div class="row"><button class="btn" id="save" disabled>Save corrected mask</button></div>
+    </section>
+
+    <section>
+      <h2>Result</h2>
+      <dl>
+        <dt>Skull-strip</dt><dd id="r-infer">—</dd>
+        <dt>Feature check</dt><dd id="r-check">—</dd>
+        <dt>Brain volume</dt><dd id="r-vol">—</dd>
+        <dt>Strokes used</dt><dd id="r-strokes">—</dd>
+        <dt>Last update</dt><dd id="r-update">—</dd>
+        <dt>Changed vs original</dt><dd id="r-changed">—</dd>
+      </dl>
+      <div class="legend"><span><i class="sw" style="background:var(--mask)"></i>Brain mask</span><span><i class="sw" style="background:var(--add)"></i>Painted brain</span><span><i class="sw" style="background:var(--remove)"></i>Painted not brain</span></div>
+      <label class="row" for="opacity">Mask opacity</label>
+      <input id="opacity" type="range" min="0" max="1" step="0.05" value="0.35">
+      <label class="row"><input type="checkbox" id="show-orig"> Show the original mask instead</label>
+    </section>
+
+    <details>
+      <summary>How the update works</summary>
+      <p class="note" style="margin-top:6px">segment(…, { correction: true }) keeps MindGrab's final layer state, so the 15 features its classifier sees can be recomputed at any voxel without re-running the network. Update refits only the classifier (15 weights plus a bias) from three things: your painted voxels, the unpainted voxels near each stroke on the slice you painted (you looked at them and left them alone), and 30,000 voxels far from any stroke, which are held to the original answer. Painted voxels always keep the label you painted.</p>
+      <pre class="log" id="log"></pre>
+    </details>
+  </aside>
+</div>
+<script type="module" src="./main.js"></script>
+</body>
+</html>
