@@ -23,7 +23,8 @@
  */
 import { largestBinaryComponent26 } from './bwlabels.js'
 import { resliceVolumeData } from './reslice-volume.js'
-import { writeNifti1, NIFTI_DT, NIFTI_INTENT_LABEL, type NiftiHeader } from './nifti.js'
+import { writeNifti1, readNifti1, decodeNiftiVoxelsToFloat32, NIFTI_DT, NIFTI_INTENT_LABEL, type NiftiHeader } from './nifti.js'
+import { isGzip, gunzip } from '../gzip.js'
 
 const DIM = 256
 const NVOX = DIM * DIM * DIM
@@ -68,6 +69,18 @@ export interface CorrectionUpdateOptions {
   learningRate?: number
   /** Seed for anchor sampling, so repeated updates are reproducible (default 1). */
   seed?: number
+  /**
+   * Treat unpainted voxels near each stroke, on the slice it was drawn on, as
+   * correct as shown (default true). Turn off when strokes cover only part of
+   * an error on their slice, or the unpainted rest of that error counts against them.
+   */
+  confirmUnpainted?: boolean
+  /**
+   * Weight of the far-away voxels held to the original prediction, relative to
+   * the strokes (default 1). Lower it to let strokes change more of the mask,
+   * for example 0.1 to fix a mistake that runs all around the brain.
+   */
+  anchorWeight?: number
 }
 
 export interface CorrectionUpdateResult {
@@ -284,7 +297,7 @@ export class CorrectionSession {
     for (const [v, l] of painted) if (this.isComputed(v)) { sIdx.push(v); sLab.push(l) }
     if (sIdx.length === 0) throw new Error('pen correction: the strokes are outside the region the network evaluated')
     const cIdx: number[] = [], cLab: number[] = []
-    for (const [v, l] of this.confirmed) if (this.isComputed(v)) { cIdx.push(v); cLab.push(l) }
+    if (options.confirmUnpainted ?? true) for (const [v, l] of this.confirmed) if (this.isComputed(v)) { cIdx.push(v); cLab.push(l) }
 
     // Distance from painted voxels (bounded box) -> gate and anchor exclusion.
     const { dist, box } = this.distanceFrom(sIdx, far)
@@ -297,7 +310,7 @@ export class CorrectionSession {
     const aIdx: number[] = []
     for (let tries = 0; aIdx.length < nAnchor && tries < nAnchor * 50; tries++) {
       const v = Math.floor(rnd() * NVOX)
-      if (!this.isComputed(v) || this.confirmed.has(v) || painted.has(v) || distAt(v) <= near) continue
+      if (!this.isComputed(v) || (cIdx.length && this.confirmed.has(v)) || painted.has(v) || distAt(v) <= near) continue
       aIdx.push(v)
     }
 
@@ -338,7 +351,7 @@ export class CorrectionSession {
       }
       if (ns) accum(0, ns, 1 / ns, (r) => y[r])
       if (nc) accum(ns, ns + nc, 1 / nc, (r) => y[r])
-      if (na) accum(ns + nc, n, 1 / na, (r) => pa[r - ns - nc])   // d KL(pa || p) / d logit
+      if (na) accum(ns + nc, n, (options.anchorWeight ?? 1) / na, (r) => pa[r - ns - nc])   // d KL(pa || p) / d logit
       for (let k = 0; k < P; k++) {
         g[k] += 2 * lambda * (theta[k] - th0[k])
         m1[k] = b1 * m1[k] + (1 - b1) * g[k]
@@ -407,6 +420,44 @@ export class CorrectionSession {
       datatypeCode: NIFTI_DT.UINT8, sclSlope: 1, sclInter: 0, calMin: 0, calMax: 0,
       intentCode: NIFTI_INTENT_LABEL, descrip: 'brainchop mindgrab corrected mask',
     })
+  }
+
+  /**
+   * Bring a reference mask (for example a hand-labeled brain mask, any grid,
+   * .nii or .nii.gz) onto the conformed grid: voxels > 0 count as brain,
+   * nearest-neighbour resampling. Compare it with `currentMask` or `dice()`.
+   */
+  async conformReference(file: ArrayBuffer | Uint8Array): Promise<Uint8Array> {
+    let bytes = file instanceof Uint8Array ? file : new Uint8Array(file)
+    if (isGzip(bytes)) bytes = await gunzip(bytes)
+    const ref = readNifti1(bytes)
+    const vals = decodeNiftiVoxelsToFloat32(ref.data, ref.header.sclSlope, ref.header.sclInter)
+    const bin = new Uint8Array(vals.length)
+    for (let i = 0; i < vals.length; i++) bin[i] = vals[i] > 0 ? 1 : 0
+    const rows = (m: number[]) => [m.slice(0, 4), m.slice(4, 8), m.slice(8, 12), m.slice(12, 16)]
+    const dims = [ref.header.dims[1], ref.header.dims[2], ref.header.dims[3]]
+    const out = resliceVolumeData({
+      srcImg: bin, srcDims: dims, srcAffine: rows(Array.from(ref.header.affine)),
+      dstDims: [DIM, DIM, DIM], dstAffine: rows(this.affine),
+      isLabel: true, labelOutputType: 'uint8',
+    }).img as Uint8Array
+    const mask = new Uint8Array(NVOX)
+    for (let v = 0; v < NVOX; v++) mask[v] = out[v] > 0 ? 1 : 0
+    return mask
+  }
+
+  /** Dice overlap and disagreement count between two conformed masks. */
+  static dice(a: Uint8Array, b: Uint8Array): { dice: number; differ: number; extra: number; missing: number } {
+    let both = 0, sa = 0, sb = 0, extra = 0, missing = 0
+    for (let v = 0; v < a.length; v++) {
+      const x = a[v] > 0, y = b[v] > 0
+      if (x) sa++
+      if (y) sb++
+      if (x && y) both++
+      else if (x) extra++
+      else if (y) missing++
+    }
+    return { dice: sa + sb ? (2 * both) / (sa + sb) : 1, differ: extra + missing, extra, missing }
   }
 
   // --- internals -------------------------------------------------------------
