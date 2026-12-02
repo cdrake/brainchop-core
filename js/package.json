@@ -65,12 +65,14 @@
     "prepack": "node -e \"const fs=require('fs');fs.copyFileSync('../THIRD_PARTY_NOTICES.md','THIRD_PARTY_NOTICES.md');fs.copyFileSync('../LICENSE','LICENSE')\"",
     "test:unit": "node --test test/webgpu_v4_unit.test.mjs",
     "test:webgpu": "node test/webgpu_v4_e2e.mjs",
-    "test": "node test/segment.test.mjs"
+    "test": "node test/segment.test.mjs",
+    "demo": "node demo/pen-correct/build.mjs"
   },
   "dependencies": {
     "@webgpu/types": "^0.1.71"
   },
   "devDependencies": {
+    "@niivue/niivue": "0.62.0",
     "esbuild": "^0.24.2",
     "typescript": "^5.9.3"
   },

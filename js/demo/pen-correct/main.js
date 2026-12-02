@@ -1,7 +1,7 @@
 // MindGrab pen-correction demo for @brainchop/core.
-// Serve the js/ folder after `npm run build:webgpu` (for example `npx serve .`) and open /demo/pen-correct/.
+// From js/: npm run build:webgpu && npm run demo, then serve js/ (for example `npx serve .`) and open /demo/pen-correct/.
 import { segment } from '../../dist/mindgrab.js'
-import { Niivue, NVImage } from 'https://cdn.jsdelivr.net/npm/@niivue/niivue@0.62.0/+esm'
+import { Niivue, NVImage } from '@niivue/niivue'
 
 const $ = (id) => document.getElementById(id)
 const PEN_BRAIN = 2, PEN_NOT = 1                // NiiVue drawing palette: 1 red, 2 green
@@ -14,7 +14,7 @@ const count = (m) => { let s = 0; for (let i = 0; i < m.length; i++) s += m[i]; 
 const tick = () => new Promise((r) => setTimeout(r, 0))
 
 async function initViewer() {
-  state.nv = new Niivue({ backColor: [0, 0, 0, 1], crosshairColor: [0.31, 0.7, 0.81, 1], isColorbar: false, penSize: 5 })
+  state.nv = new Niivue({ backColor: [0, 0, 0, 1], crosshairColor: [0.31, 0.7, 0.81, 1], isColorbar: false, penSize: 5, loadingText: 'Open a NIfTI file, or drop one here' })
   await state.nv.attachTo('gl')
   state.nv.setSliceType(state.nv.sliceTypeMultiplanar)
   state.nv.setDrawOpacity(0.75)
