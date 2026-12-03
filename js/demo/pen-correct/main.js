@@ -5,7 +5,7 @@ import { Niivue, NVImage } from '@niivue/niivue'
 
 const $ = (id) => document.getElementById(id)
 const PEN_BRAIN = 2, PEN_NOT = 1                // NiiVue drawing palette: 1 red, 2 green
-const state = { nv: null, input: null, name: '', session: null, strokes: [], lastBitmap: null, ras2nat: null, busy: false, refBytes: null, refName: '', ref: null }
+const state = { nv: null, input: null, name: '', session: null, strokes: [], lastBitmap: null, ras2nat: null, busy: false, refBytes: null, refName: '', ref: null, compare: null, comparing: false, view: 3 }
 
 const setStatus = (msg, cls = '') => { const s = $('status'); s.textContent = msg; s.className = 'status ' + cls }
 const setBar = (f) => { $('bar').style.width = (Math.max(0, Math.min(1, f)) * 100).toFixed(1) + '%' }
@@ -13,16 +13,17 @@ const log = (line) => { const el = $('log'); el.textContent += line + '\n'; el.s
 const count = (m) => { let s = 0; for (let i = 0; i < m.length; i++) s += m[i]; return s }
 const tick = () => new Promise((r) => setTimeout(r, 0))
 
+const DIFF_CMAP = {
+  R: [0, 0, 255, 255, 255, 255], G: [0, 0, 0, 0, 215, 215], B: [0, 0, 255, 255, 0, 0],
+  A: [0, 0, 255, 255, 255, 255], I: [0, 63, 64, 191, 192, 255],
+}
 async function initViewer() {
   state.nv = new Niivue({ backColor: [0, 0, 0, 1], crosshairColor: [0.31, 0.7, 0.81, 1], isColorbar: false, penSize: 5, loadingText: 'Open a NIfTI file, or drop one here' })
   await state.nv.attachTo('gl')
   state.nv.setSliceType(state.nv.sliceTypeMultiplanar)
   state.nv.setDrawOpacity(0.75)
   // Disagreement with the hand label: 1 = extra (MindGrab says brain, label says not) magenta, 2 = missing yellow.
-  state.nv.addColormap('handlabel-diff', {
-    R: [0, 0, 255, 255, 255, 255], G: [0, 0, 0, 0, 215, 215], B: [0, 0, 255, 255, 0, 0],
-    A: [0, 0, 255, 255, 255, 255], I: [0, 63, 64, 191, 192, 255],
-  })
+  state.nv.addColormap('handlabel-diff', DIFF_CMAP)
 }
 
 async function show(volBytes, name, mask) {
@@ -31,8 +32,8 @@ async function show(volBytes, name, mask) {
   nv.addVolume(await NVImage.loadFromUrl({ url: volBytes.slice().buffer, name }))
   if (mask) await showMask(mask)
 }
-async function overlay(data, name, colormap, opacity, calMin, calMax) {
-  const nv = state.nv, base = nv.volumes[0]
+async function overlay(data, name, colormap, opacity, calMin, calMax, nv = state.nv) {
+  const base = nv.volumes[0]
   const bytes = await NVImage.createNiftiArray([256, 256, 256], [1, 1, 1], Array.from(base.hdr.affine.flat()), 2, data)
   const ov = await NVImage.loadFromUrl({ url: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), name, colormap, opacity })
   ov.cal_min = calMin; ov.cal_max = calMax
@@ -50,6 +51,7 @@ async function showMask(mask) {
     await overlay(diff, 'diff.nii', 'handlabel-diff', 0.9, 0, 2)   // 1 -> magenta, 2 -> yellow on the colormap above
   }
   updateRefStats(mask)
+  if (state.comparing) await renderCompare()
 }
 
 function updateRefStats(mask) {
@@ -157,6 +159,53 @@ async function resetAll() {
   setStatus('Back to the original mask.', 'ok')
 }
 
+// Compare 3-up: hand label, MindGrab's original mask and the corrected mask on the same slice, crosshairs linked.
+async function ensureCompareViewers() {
+  if (state.compare) return state.compare
+  const opts = { backColor: [0, 0, 0, 1], crosshairColor: [0.31, 0.7, 0.81, 1], isColorbar: false, show3Dcrosshair: true }
+  const views = []
+  for (const id of ['gl-ref', 'gl-orig', 'gl-corr']) { const v = new Niivue(opts); await v.attachTo(id); v.addColormap('handlabel-diff', DIFF_CMAP); views.push(v) }
+  for (const v of views) v.broadcastTo(views.filter((o) => o !== v), { '2d': true, '3d': true })
+  return (state.compare = views)
+}
+async function renderCompare() {
+  const s = state.session
+  if (!s) return
+  const views = await ensureCompareViewers()
+  const img = s.conformedImage(), op = Number($('opacity').value), diffOn = state.ref && $('show-diff').checked
+  const masks = [state.ref, s.originalMask, s.currentMask]
+  const crosshair = state.nv.scene.crosshairPos.slice()
+  for (let k = 0; k < 3; k++) {
+    const v = views[k]
+    while (v.volumes.length) v.removeVolume(v.volumes[0])
+    v.addVolume(await NVImage.loadFromUrl({ url: img.slice().buffer, name: 'conformed.nii' }))
+    const m = masks[k]
+    if (!m) continue
+    await overlay(m, 'mask.nii', 'blue', op * (diffOn && k ? 0.5 : 1), 0.5, 1, v)
+    if (diffOn && k) {
+      const diff = new Uint8Array(m.length)
+      for (let i = 0; i < m.length; i++) if (m[i] !== state.ref[i]) diff[i] = m[i] ? 1 : 2
+      await overlay(diff, 'diff.nii', 'handlabel-diff', 0.9, 0, 2, v)
+    }
+    v.setSliceType(state.view === 3 ? v.sliceTypeCoronal : state.view)
+    v.scene.crosshairPos = crosshair.slice(); v.drawScene()
+  }
+  const vol = (m) => (count(m) / 1000).toFixed(1) + ' mL'
+  $('cap-ref').textContent = state.ref ? vol(state.ref) : 'Open a hand label to fill this panel'
+  const d = (m) => (state.ref ? `Dice ${(100 * CorrectionSession.dice(m, state.ref).dice).toFixed(2)}% · ` : '') + vol(m)
+  $('cap-orig').textContent = d(s.originalMask)
+  $('cap-corr').textContent = d(s.currentMask) + (s.currentMask === s.originalMask ? ' (no update yet)' : '')
+}
+async function setCompare(on) {
+  state.comparing = on
+  $('compare-btn').setAttribute('aria-pressed', String(on))
+  $('compare').hidden = !on; $('gl').style.visibility = on ? 'hidden' : 'visible'
+  $('viewer').classList.toggle('comparing', on)
+  if (on) { setPen('off'); await renderCompare(); for (const v of state.compare) v.resizeListener() }
+  else { state.nv.resizeListener(); state.nv.drawScene() }
+  for (const id of ['pen-add', 'pen-remove']) $(id).disabled = on || !state.session
+}
+
 function saveMask() {
   const s = state.session
   if (!s) return
@@ -167,6 +216,8 @@ function saveMask() {
 
 function setPenUI(on) {
   for (const id of ['pen-add', 'pen-remove', 'update', 'undo', 'reset']) $(id).disabled = !on
+  $('compare-btn').disabled = !on
+  if (!on && state.comparing) setCompare(false)
   if (!on) { setPen('off'); $('save').disabled = true }
 }
 function setPen(mode) {
@@ -205,12 +256,15 @@ $('pen-add').addEventListener('click', () => setPen('add'))
 $('pen-remove').addEventListener('click', () => setPen('remove'))
 $('filled').addEventListener('change', () => setPen(currentPen()))
 $('pensize').addEventListener('input', (e) => { $('pensize-v').textContent = e.target.value; if (state.nv) state.nv.opts.penSize = Number(e.target.value) })
-$('opacity').addEventListener('input', (e) => { const nv = state.nv; if (nv) for (let i = 1; i < nv.volumes.length; i++) nv.setOpacity(i, Number(e.target.value)) })
+$('opacity').addEventListener('input', (e) => { for (const nv of [state.nv, ...(state.compare || [])]) if (nv) for (let i = 1; i < nv.volumes.length; i++) nv.setOpacity(i, Number(e.target.value)) })
 $('show-orig').addEventListener('change', (e) => { const s = state.session; if (s) showMask(e.target.checked ? s.originalMask : s.currentMask) })
-document.querySelectorAll('.viewbar button').forEach((b) => b.addEventListener('click', () => {
-  document.querySelectorAll('.viewbar button').forEach((o) => o.setAttribute('aria-pressed', String(o === b)))
-  state.nv?.setSliceType(Number(b.dataset.view))
+document.querySelectorAll('.viewbar button[data-view]').forEach((b) => b.addEventListener('click', () => {
+  document.querySelectorAll('.viewbar button[data-view]').forEach((o) => o.setAttribute('aria-pressed', String(o === b)))
+  state.view = Number(b.dataset.view)
+  state.nv?.setSliceType(state.view)
+  if (state.compare) for (const v of state.compare) v.setSliceType(state.view === 3 ? v.sliceTypeCoronal : state.view)
 }))
+$('compare-btn').addEventListener('click', () => setCompare(!state.comparing).catch((e) => setStatus('Compare failed: ' + e.message, 'err')))
 const viewer = $('viewer')
 viewer.addEventListener('dragover', (e) => e.preventDefault())
 viewer.addEventListener('drop', (e) => { e.preventDefault(); openFile(e.dataTransfer.files[0]) })
