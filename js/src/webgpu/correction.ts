@@ -81,6 +81,16 @@ export interface CorrectionUpdateOptions {
    * for example 0.1 to fix a mistake that runs all around the brain.
    */
   anchorWeight?: number
+  /**
+   * Which head to refit. 'linear' (default) refits MindGrab's own 1x1 classifier.
+   * 'mlp' (experimental) adds a small residual MLP over the classifier's features plus the
+   * image intensity, which can fix errors the linear head cannot (for example a hand label that
+   * leaves out the outer CSF). It anchors to the original near the brain surface as well as far
+   * away, and by default only moves voxels in the direction a stroke asked for.
+   */
+  head?: 'linear' | 'mlp'
+  /** MLP head only: change voxels only in a direction some stroke asked for (default true). */
+  directional?: boolean
 }
 
 export interface CorrectionUpdateResult {
@@ -115,6 +125,14 @@ function geluTanh(x: number): number {
   if (u > 9) u = 9
   else if (u < -9) u = -9
   return 0.5 * x * (1 + Math.tanh(u))
+}
+function geluTanhGrad(x: number): number {
+  const x2 = x * x
+  let u = K_GELU * (x + 0.044715 * x2 * x)
+  if (u > 9) u = 9
+  else if (u < -9) u = -9
+  const t = Math.tanh(u)
+  return 0.5 * (1 + t) + 0.5 * x * (1 - t * t) * K_GELU * (1 + 3 * 0.044715 * x2)
 }
 const ACT: Record<string, (x: number) => number> = {
   gelu_tanh: geluTanh,
@@ -184,6 +202,9 @@ export class CorrectionSession {
   private readonly feat = new Float64Array(64)
   private confirmed = new Map<number, number>()
   private lastStrokeKeys = new Set<string>()
+  private extras: { I: Float32Array; Is: Float32Array; mean: number[]; sd: number[] } | null = null
+  private surface: Int32Array | null = null
+  private deep: Int32Array | null = null
 
   constructor(init: CorrectionSessionInit) {
     const st = init.state
@@ -273,6 +294,7 @@ export class CorrectionSession {
    * Pass every stroke each time (the session works out which ones are new).
    */
   update(strokes: CorrectionStroke[], options: CorrectionUpdateOptions = {}): CorrectionUpdateResult {
+    if (options.head === 'mlp') return this.updateMlp(strokes, options)
     const t0 = performance.now()
     const near = options.nearMm ?? 10, far = options.farMm ?? 25
     const nAnchor = options.anchors ?? 30000, steps = options.steps ?? 250, lr = options.learningRate ?? 3e-3
@@ -461,6 +483,245 @@ export class CorrectionSession {
   }
 
   // --- internals -------------------------------------------------------------
+
+  // ---- Experimental MLP head ---------------------------------------------------------------
+  // margin(x) = w.x + c + v.gelu(A x + a), x = [15 features, intensity, smoothed intensity, intensity^2]
+  // (extras standardized over the volume). Starts equal to MindGrab's classifier (extra weights and v are 0).
+  // In simulation (12 scans) the linear head's ceiling on these features is about +0.3 Dice points over
+  // MindGrab, and three strokes gave it +0.5 (painted voxels count). With anchors far away, near the surface
+  // and deep inside the brain at weight 10, the MLP gave +0.2 to +2.4 points on the four hardest scans.
+
+  private static readonly NX = 3
+  private static readonly HID = 16
+
+  private ensureExtras(): void {
+    if (this.extras) return
+    const img = this.conformedImg, I = new Float32Array(NVOX)
+    for (let v = 0; v < NVOX; v++) I[v] = img[v] / 255
+    // Separable Gaussian, sigma 1 voxel, radius 4 (as scipy.ndimage.gaussian_filter).
+    const kr = 4, ker = new Float32Array(2 * kr + 1)
+    let ks = 0
+    for (let t = -kr; t <= kr; t++) ks += (ker[t + kr] = Math.exp(-0.5 * t * t))
+    for (let t = 0; t < ker.length; t++) ker[t] /= ks
+    let a = I.slice(), b = new Float32Array(NVOX)
+    for (const stride of [1, DIM, DIM * DIM]) {
+      for (let v = 0; v < NVOX; v++) {
+        const p = Math.floor(v / stride) % DIM
+        let acc = 0
+        for (let t = -kr; t <= kr; t++) {
+          let q = p + t
+          if (q < 0) q = -q - 1                       // reflect, like scipy's default mode
+          else if (q >= DIM) q = 2 * DIM - q - 1
+          acc += ker[t + kr] * a[v + (q - p) * stride]
+        }
+        b[v] = acc
+      }
+      const tmp = a; a = b; b = tmp
+    }
+    const Is = a
+    const mean = [0, 0, 0], sq = [0, 0, 0]
+    for (let v = 0; v < NVOX; v++) {
+      const x0 = I[v], x1 = Is[v], x2 = x0 * x0
+      mean[0] += x0; mean[1] += x1; mean[2] += x2; sq[0] += x0 * x0; sq[1] += x1 * x1; sq[2] += x2 * x2
+    }
+    const sd = [0, 0, 0]
+    for (let k = 0; k < 3; k++) { mean[k] /= NVOX; sd[k] = Math.sqrt(Math.max(sq[k] / NVOX - mean[k] * mean[k], 0)) + 1e-6 }
+    this.extras = { I, Is, mean, sd }
+  }
+
+  private inputs(v: number, out: Float64Array): Float64Array {
+    const chan = this.st.chan
+    this.features(v, out)
+    const e = this.extras!, x0 = e.I[v]
+    out[chan] = (x0 - e.mean[0]) / e.sd[0]
+    out[chan + 1] = (e.Is[v] - e.mean[1]) / e.sd[1]
+    out[chan + 2] = (x0 * x0 - e.mean[2]) / e.sd[2]
+    return out
+  }
+
+  /** Voxels of the original mask that touch background (6-neighborhood). */
+  private ensureSurface(): Int32Array {
+    if (this.surface) return this.surface
+    const m = this.originalMask, out: number[] = []
+    for (let k = 1; k < DIM - 1; k++) for (let j = 1; j < DIM - 1; j++) for (let i = 1; i < DIM - 1; i++) {
+      const v = i + DIM * j + DIM * DIM * k
+      if (m[v] && (!m[v - 1] || !m[v + 1] || !m[v - DIM] || !m[v + DIM] || !m[v - DIM * DIM] || !m[v + DIM * DIM])) out.push(v)
+    }
+    return (this.surface = Int32Array.from(out))
+  }
+
+  /** Voxels of the original mask more than 5 voxels (6-neighbor erosion) from its surface. */
+  private ensureDeep(): Int32Array {
+    if (this.deep) return this.deep
+    let a = this.originalMask.slice(), b = new Uint8Array(NVOX)
+    for (let pass = 0; pass < 5; pass++) {
+      b.fill(0)
+      for (let k = 1; k < DIM - 1; k++) for (let j = 1; j < DIM - 1; j++) for (let i = 1; i < DIM - 1; i++) {
+        const v = i + DIM * j + DIM * DIM * k
+        b[v] = a[v] & a[v - 1] & a[v + 1] & a[v - DIM] & a[v + DIM] & a[v - DIM * DIM] & a[v + DIM * DIM]
+      }
+      const t = a; a = b; b = t
+    }
+    const out: number[] = []
+    for (let v = 0; v < NVOX; v++) if (a[v]) out.push(v)
+    return (this.deep = Int32Array.from(out))
+  }
+
+  private updateMlp(strokes: CorrectionStroke[], options: CorrectionUpdateOptions): CorrectionUpdateResult {
+    const t0 = performance.now()
+    const near = options.nearMm ?? 10, far = options.farMm ?? 25
+    const steps = options.steps ?? 250, lr = options.learningRate ?? 3e-3
+    const chan = this.st.chan, D = chan + CorrectionSession.NX, H = CorrectionSession.HID
+    this.ensureExtras()
+    const surf = this.ensureSurface()
+
+    const painted = new Map<number, number>()
+    for (const s of strokes) for (let i = 0; i < s.voxels.length; i++) painted.set(s.voxels[i] | 0, s.label)
+    if (painted.size === 0) throw new Error('pen correction: no painted voxels')
+    for (const s of strokes) {
+      const key = `${s.label}:${s.voxels.length}:${s.voxels[0]}:${s.voxels[s.voxels.length - 1]}`
+      if (this.lastStrokeKeys.has(key)) continue
+      this.lastStrokeKeys.add(key)
+      this.addConfirmed(s.voxels, painted, far)
+    }
+    for (const v of painted.keys()) this.confirmed.delete(v)
+    const sIdx: number[] = [], sLab: number[] = []
+    let anyBrain = false, anyNot = false
+    for (const [v, l] of painted) {
+      if (l) anyBrain = true; else anyNot = true
+      if (this.isComputed(v)) { sIdx.push(v); sLab.push(l) }
+    }
+    if (sIdx.length === 0) throw new Error('pen correction: the strokes are outside the region the network evaluated')
+    const cIdx: number[] = [], cLab: number[] = []
+    if (options.confirmUnpainted ?? true) for (const [v, l] of this.confirmed) if (this.isComputed(v)) { cIdx.push(v); cLab.push(l) }
+
+    const { dist, box } = this.distanceFrom(sIdx, far)
+    const distAt = (v: number): number => {
+      const i = v & 255, j = (v >> 8) & 255, k = v >>> 16
+      if (i < box[0] || i > box[3] || j < box[1] || j > box[4] || k < box[2] || k > box[5]) return 1e9
+      return dist[((k - box[2]) * (box[4] - box[1] + 1) + (j - box[1])) * (box[3] - box[0] + 1) + (i - box[0])]
+    }
+    // Anchors held to the original, all away from the strokes: a third anywhere, a third within 5 voxels of the
+    // original brain surface, a third deep inside the original brain (a "not brain" stroke on the brainstem
+    // otherwise teaches the head to cut out deep white matter, which looks similar).
+    const rnd = mulberry32(options.seed ?? 1)
+    const third = Math.floor((options.anchors ?? 100000) / 3)
+    const ok = (v: number) => v >= 0 && v < NVOX && this.isComputed(v) && !painted.has(v) && !this.confirmed.has(v) && distAt(v) > near
+    const aIdx: number[] = []
+    const drawFrom = (pick: () => number) => {
+      for (let tries = 0, got = 0; got < third && tries < third * 50; tries++) { const v = pick(); if (v >= 0 && ok(v)) { aIdx.push(v); got++ } }
+    }
+    drawFrom(() => Math.floor(rnd() * NVOX))
+    if (surf.length) drawFrom(() => {
+      const b = surf[Math.floor(rnd() * surf.length)]
+      const di = Math.round(rnd() * 10 - 5), dj = Math.round(rnd() * 10 - 5), dk = Math.round(rnd() * 10 - 5)
+      if (di * di + dj * dj + dk * dk > 25) return -1
+      const i = (b & 255) + di, j = ((b >> 8) & 255) + dj, k = (b >>> 16) + dk
+      return i < 0 || j < 0 || k < 0 || i >= DIM || j >= DIM || k >= DIM ? -1 : i + DIM * j + DIM * DIM * k
+    })
+    const deep = this.ensureDeep()
+    if (deep.length) drawFrom(() => deep[Math.floor(rnd() * deep.length)])
+    const aw = options.anchorWeight ?? 10
+
+    // Inputs and targets.
+    const ns = sIdx.length, nc = cIdx.length, na = aIdx.length, n = ns + nc + na
+    const X = new Float32Array(n * D), tgt = new Float32Array(n), xv = new Float64Array(64)
+    const all = sIdx.concat(cIdx, aIdx)
+    for (let r = 0; r < n; r++) {
+      this.inputs(all[r], xv)
+      for (let k = 0; k < D; k++) X[r * D + k] = xv[k]
+      if (r < ns) tgt[r] = sLab[r]
+      else if (r < ns + nc) tgt[r] = cLab[r - ns]
+      else {
+        let m = this.c0
+        for (let k = 0; k < chan; k++) m += this.w0[k] * xv[k]
+        tgt[r] = 1 / (1 + Math.exp(-m))                    // original P(brain): cross-entropy to it has the KL gradient
+      }
+    }
+
+    // Parameters: w (D), c, A (H x D), a (H), v (H).
+    const iC = D, iA = D + 1, ia = iA + H * D, iv = ia + H, P = iv + H
+    const th = new Float64Array(P), th0 = new Float64Array(P)
+    for (let k = 0; k < chan; k++) th[k] = this.w0[k]
+    th[iC] = this.c0
+    const g0 = mulberry32((options.seed ?? 1) + 7)
+    const gauss = () => { const u = Math.max(g0(), 1e-12), w = g0(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * w) }
+    for (let q = 0; q < H * D; q++) th[iA + q] = gauss() / Math.sqrt(D)
+    th0.set(th)
+    const m1 = new Float64Array(P), m2 = new Float64Array(P), g = new Float64Array(P)
+    const pre = new Float64Array(H), hid = new Float64Array(H)
+    // Minibatches keep each step cheap in the browser: up to 4096 painted, 4096 confirmed, 8192 anchors.
+    const bs = [Math.min(ns, 4096), Math.min(nc, 4096), Math.min(na, 8192)]
+    const groups: Array<[number, number, number, number]> = [[0, ns, bs[0], 1], [ns, nc, bs[1], 1], [ns + nc, na, bs[2], aw]]
+    const rb = mulberry32((options.seed ?? 1) + 13)
+    const b1 = 0.9, b2 = 0.999, eps = 1e-8, lambda = 1e-3
+    for (let it = 1; it <= steps; it++) {
+      g.fill(0)
+      for (const [off, cnt, take, wgt] of groups) {
+        if (!cnt || !take) continue
+        const scale = wgt / take
+        for (let t = 0; t < take; t++) {
+          const r = off + (take === cnt ? t : Math.floor(rb() * cnt)), o = r * D
+          let m = th[iC]
+          for (let k = 0; k < D; k++) m += th[k] * X[o + k]
+          for (let h = 0; h < H; h++) {
+            let z = th[ia + h]
+            const ao = iA + h * D
+            for (let k = 0; k < D; k++) z += th[ao + k] * X[o + k]
+            pre[h] = z; hid[h] = geluTanh(z); m += th[iv + h] * hid[h]
+          }
+          const d = (1 / (1 + Math.exp(-m)) - tgt[r]) * scale
+          for (let k = 0; k < D; k++) g[k] += d * X[o + k]
+          g[iC] += d
+          for (let h = 0; h < H; h++) {
+            g[iv + h] += d * hid[h]
+            const dz = d * th[iv + h] * geluTanhGrad(pre[h])
+            if (dz === 0) continue
+            g[ia + h] += dz
+            const ao = iA + h * D
+            for (let k = 0; k < D; k++) g[ao + k] += dz * X[o + k]
+          }
+        }
+      }
+      for (let q = 0; q < P; q++) {
+        // L2 toward the start on the linear part and on v; A is free (v = 0 makes it inert at the start).
+        if (q < iA || q >= iv) g[q] += 2 * lambda * (th[q] - th0[q])
+        m1[q] = b1 * m1[q] + (1 - b1) * g[q]
+        m2[q] = b2 * m2[q] + (1 - b2) * g[q] * g[q]
+        th[q] -= lr * (m1[q] / (1 - b1 ** it)) / (Math.sqrt(m2[q] / (1 - b2 ** it)) + eps)
+      }
+    }
+
+    // Apply everywhere the classifier ran.
+    const dirOn = options.directional ?? true
+    const removeOnly = dirOn && !anyBrain, addOnly = dirOn && !anyNot
+    const lab = this.raw.slice()
+    for (let v = 0; v < NVOX; v++) {
+      if (!this.isComputed(v)) continue
+      if ((removeOnly && !lab[v]) || (addOnly && lab[v])) continue   // could not change in this direction
+      this.inputs(v, xv)
+      let m = th[iC]
+      for (let k = 0; k < D; k++) m += th[k] * xv[k]
+      for (let h = 0; h < H; h++) {
+        let z = th[ia + h]
+        const ao = iA + h * D
+        for (let k = 0; k < D; k++) z += th[ao + k] * xv[k]
+        m += th[iv + h] * geluTanh(z)
+      }
+      lab[v] = m > 0 ? 1 : 0
+    }
+    const mask = largestBinaryComponent26(lab, [DIM, DIM, DIM], true) as Uint8Array
+    if (dirOn) {
+      const o = this.originalMask
+      if (!anyBrain) for (let v = 0; v < NVOX; v++) mask[v] &= o[v]          // only "not brain" strokes: remove only
+      if (!anyNot) for (let v = 0; v < NVOX; v++) mask[v] |= o[v]            // only "brain" strokes: add only
+    }
+    for (const [v, l] of painted) mask[v] = l
+    let changed = 0
+    for (let v = 0; v < NVOX; v++) if (mask[v] !== this.originalMask[v]) changed++
+    this.currentMask = mask
+    return { mask, changedVoxels: changed, paintedVoxels: ns, confirmedVoxels: nc, elapsedMs: performance.now() - t0 }
+  }
 
   private addConfirmed(voxels: ArrayLike<number>, painted: Map<number, number>, radius: number): void {
     const n = voxels.length
