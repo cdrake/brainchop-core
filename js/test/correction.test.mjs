@@ -60,3 +60,22 @@ test('pen correction: decode, refit near the stroke, leave far voxels alone', { 
 
   assert.equal(s.reset()[idx(130, 128, 128)], 1, 'reset restores the original mask')
 })
+
+test('pen correction, MLP head: painted labels kept, remove-only strokes never add brain', { skip: !existsSync(dist) && 'build first' }, async () => {
+  const { CorrectionSession } = await import(dist)
+  const raw = new Uint8Array(NVOX)
+  for (let v = 0; v < NVOX; v++) raw[v] = (v & 255) >= 128 ? 1 : 0
+  const header = { dims: [3, 256, 256, 256, 1, 1, 1, 1], pixDims: [1, 1, 1, 1, 1, 1, 1, 1], stoXyz: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] }
+  const s = new CorrectionSession({
+    state: syntheticState(), rawLabels: raw, mask: raw.slice(), conformedImg: new Uint8Array(NVOX),
+    conformedAffine: header.stoXyz, origHeader: header, origDims: [256, 256, 256],
+  })
+  const vox = []
+  for (let j = 100; j <= 156; j++) for (let i = 128; i <= 135; i++) vox.push(idx(i, j, 128))
+  const r = s.update([{ voxels: vox, label: 0 }], { head: 'mlp', scope: 'everywhere', steps: 60, anchors: 20000 })
+  for (const v of vox) assert.equal(r.mask[v], 0, 'painted voxels keep the painted label')
+  let added = 0
+  for (let v = 0; v < NVOX; v++) if (r.mask[v] && !raw[v]) added++
+  assert.equal(added, 0, 'only Not-brain strokes: the MLP head removes but never adds')
+  assert.equal(r.mask[idx(250, 128, 128)], 1, 'clear brain stays brain')
+})

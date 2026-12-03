@@ -135,11 +135,16 @@ async function update() {
     collectNewStrokes()
     if (!state.strokes.length) { setStatus('Paint over a mistake first, using the Brain or Not brain pen.', 'err'); return }
     setStatus('Refitting the final layer…'); await tick()
-    const r = s.update(state.strokes, { scope: $('scope-local').checked ? 'local' : 'everywhere', confirmUnpainted: $('confirm').checked, anchorWeight: Number($('strength').value) })
+    const mlp = $('head-mlp').checked
+    if (mlp) { setStatus('Refitting the nonlinear head (this can take 10 to 30 seconds)…'); await tick() }
+    // The nonlinear head always applies everywhere and sets its own anchor strength as strokes accumulate.
+    const r = s.update(state.strokes, mlp
+      ? { head: 'mlp', scope: 'everywhere', confirmUnpainted: $('confirm').checked }
+      : { scope: $('scope-local').checked ? 'local' : 'everywhere', confirmUnpainted: $('confirm').checked, anchorWeight: Number($('strength').value) })
     await showMask($('show-orig').checked ? s.originalMask : r.mask)
     $('r-vol').textContent = (count(r.mask) / 1000).toFixed(1) + ' mL'
     $('r-strokes').textContent = `${r.paintedVoxels.toLocaleString()} painted, ${r.confirmedVoxels.toLocaleString()} confirmed`
-    $('r-update').textContent = (r.elapsedMs / 1000).toFixed(2) + ' s, ' + ($('scope-local').checked ? 'near strokes' : 'everywhere')
+    $('r-update').textContent = (r.elapsedMs / 1000).toFixed(2) + ' s, ' + (mlp ? 'nonlinear' : $('scope-local').checked ? 'near strokes' : 'everywhere')
     $('r-changed').textContent = r.changedVoxels.toLocaleString() + ' voxels'
     $('save').disabled = false
     setStatus('Updated. Check neighboring slices, then paint where it is still wrong.', 'ok')

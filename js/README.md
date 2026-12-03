@@ -184,7 +184,24 @@ Unpainted voxels near each stroke on the slice it was drawn on count as
 "correct as shown", and a sample of far-away voxels is held to the original
 prediction. `scope: 'local'` (default) applies the update within 25 mm of the
 strokes; `'everywhere'` applies it to the whole volume. The session holds about
-300 MB. A runnable demo is in `demo/pen-correct/`: run `npm run build:webgpu`
+300 MB.
+
+The linear head can only move one boundary in a fixed feature space, so it
+cannot fix errors where those features look alike (for example a hand label
+that leaves out the outer CSF). `head: 'mlp'` (experimental) adds a small
+residual MLP over the 15 features plus the image intensity, anchored to the
+original far away, near the brain surface, and deep inside the brain. By
+default it only changes voxels in a direction some stroke asked for
+(`directional: false` to turn that off). It always applies everywhere and takes
+a few seconds per update. In simulation on 12 scans the linear head's ceiling is
+about +0.3 Dice points over MindGrab; on the NFBS sample, two strokes gave
++0.85 points with the MLP head against +0.43 with the linear head.
+
+```js
+s.update(strokes, { head: 'mlp' })
+```
+
+A runnable demo is in `demo/pen-correct/`: run `npm run build:webgpu`
 and `npm run demo`, serve this folder (for example `npx serve .`) and open
 `/demo/pen-correct/`.
 
