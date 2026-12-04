@@ -4,7 +4,7 @@
 // reslicing entirely in JS + WebGPU with zero WASM binaries.
 
 import { BrainchopError } from '../error.js'
-import { acquireDevice, canonicalModelName } from '../device.js'
+import { acquireDevice, canonicalModelName, WEBGPU_DEVICE_TIMEOUT_MS } from '../device.js'
 import { MODEL_BINS } from '../modules.js'
 import { assetUrl } from '../run.js'
 import type {
@@ -49,6 +49,7 @@ const CONFORM_SHAPE: [number, number, number] = [CONFORM_DIM, CONFORM_DIM, CONFO
 const CONFORM_NVOX = CONFORM_DIM * CONFORM_DIM * CONFORM_DIM
 const DEFAULT_WEBGPU_TIMEOUT_MS = 120_000
 const INITIALIZATION_TIMEOUT_MS = 120_000
+const ERROR_SCOPE_TIMEOUT_MS = 2_000
 
 const TARGET_CLASSES_18 = new Set([1, 2, 5, 6, 13])
 const DK104_CORTICAL_FAMILY_OF = (cls: number): number =>
@@ -146,12 +147,32 @@ export function disposeWebGpuResources(): void {
   releaseBwLabelScratch()
 }
 
-async function getOwnedDevice(model: ModelName): Promise<GPUDevice> {
+async function popErrorScopeBounded(dev: GPUDevice, timeoutMs: number): Promise<GPUError | null> {
+  if ((dev as GPUDevice & { __isLost?: boolean }).__isLost) return null
+  if (typeof dev.popErrorScope !== 'function') return null
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const scopePromise = Promise.resolve().then(() => dev.popErrorScope())
+  scopePromise.catch(() => {})
+  try {
+    return await Promise.race([
+      scopePromise,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), Math.max(1, timeoutMs))
+      }),
+    ])
+  } catch {
+    return null
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+async function getOwnedDevice(model: ModelName, timeoutMs?: number): Promise<GPUDevice> {
   if (sharedOwnedDevice && !(sharedOwnedDevice as GPUDevice & { __isLost?: boolean }).__isLost) {
     return sharedOwnedDevice
   }
   sharedOwnedDevice = null
-  const dev = await acquireDevice(model)
+  const dev = await acquireDevice(model, timeoutMs !== undefined ? { timeoutMs } : undefined)
   sharedOwnedDevice = dev
   return dev
 }
@@ -393,18 +414,25 @@ async function runV4Inference(params: {
   } = params
 
   const ownsDevice = !callerDevice
-  const initialDevice = callerDevice ?? await getOwnedDevice(model)
+  const acquireLimit = Math.min(
+    WEBGPU_DEVICE_TIMEOUT_MS,
+    Math.max(50, Math.floor(timeoutMs / 3)),
+  )
+  const initialDevice = callerDevice ?? await getOwnedDevice(model, acquireLimit)
   const modelEntry = buildV4ModelEntry(canonical, webgpuMode, disableSubgroups, tissueMode)
   const totalLayers = canonical === 'mindgrab' ? 25 : 13
 
   const runAttempt = async (dev: GPUDevice, entry: Record<string, unknown>) => {
     clearWorkspaceTimer(dev)
+    const devTagged = dev as GPUDevice & { __isLost?: boolean }
     const hasScopes =
       typeof dev.pushErrorScope === 'function' && typeof dev.popErrorScope === 'function'
     let oomScopeOpen = false
     let execute: V4ExecuteFn | null = null
     let timer: ReturnType<typeof setTimeout> | undefined
     let succeeded = false
+    let timedOut = false
+    let settled = false
 
     if (hasScopes) {
       dev.pushErrorScope('out-of-memory')
@@ -448,11 +476,14 @@ async function runV4Inference(params: {
         })
         return outputs
       })()
+      // Suppress late rejections if timeout or device.lost wins the race.
+      work.catch(() => {})
 
-      const outputs = await Promise.race([
+      const racers: Array<Promise<Array<Uint8Array | Float32Array>>> = [
         work,
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
+            timedOut = true
             reject(new BrainchopError(
               'inference-failed',
               `the ${model} WebGPU inference did not finish within ${timeoutMs} ms; the GPU device may have been lost`,
@@ -460,11 +491,26 @@ async function runV4Inference(params: {
             ))
           }, timeoutMs)
         }),
-      ])
+      ]
+      if (dev.lost && typeof dev.lost.then === 'function') {
+        racers.push(new Promise<never>((_, reject) => {
+          dev.lost.then((info) => {
+            devTagged.__isLost = true
+            if (!settled) {
+              reject(new Error(
+                `GPU device was lost during ${canonical} inference (${info?.message || info?.reason || 'unknown'})`,
+              ))
+            }
+          }).catch(() => {})
+        }))
+      }
+
+      const outputs = await Promise.race(racers)
+      settled = true
 
       if (oomScopeOpen) {
         oomScopeOpen = false
-        const oomError = await dev.popErrorScope()
+        const oomError = await popErrorScopeBounded(dev, Math.min(ERROR_SCOPE_TIMEOUT_MS, timeoutMs))
         if (oomError) {
           const err = new Error(
             `WebGPU out of memory (${oomError.message || 'allocation failed'})`,
@@ -477,25 +523,34 @@ async function runV4Inference(params: {
       succeeded = true
       return { outputs, device: dev }
     } catch (error) {
+      settled = true
       if (oomScopeOpen) {
         oomScopeOpen = false
-        try {
-          const scopedOom = await dev.popErrorScope()
+        if (!timedOut && !devTagged.__isLost) {
+          const scopedOom = await popErrorScopeBounded(dev, Math.min(ERROR_SCOPE_TIMEOUT_MS, timeoutMs))
           if (scopedOom && error && typeof error === 'object' && !('oomError' in error)) {
             ;(error as { oomError?: unknown }).oomError = scopedOom
           }
-        } catch { /* device may already be lost */ }
+        }
       }
       throw error
     } finally {
+      settled = true
       clearTimeout(timer)
+      if (timedOut) {
+        devTagged.__isLost = true
+      }
+      // For PVE (`tissueMode`), release the pooled WebGPU workspace immediately
+      // after readback (~680-1,050 MiB unified RAM) before CPU CAT-lite fitting
+      // and 4-volume encoding run, preventing iOS WebKit Jetsam tab reloads.
+      const keepWorkspace = succeeded && !tissueMode
       const exec = execute as V4ExecuteFn | null
       if (exec) {
         try {
-          exec.dispose({ keepSharedWorkspace: succeeded })
+          exec.dispose({ keepSharedWorkspace: keepWorkspace })
         } catch { /* ignore */ }
       }
-      if (succeeded) {
+      if (keepWorkspace) {
         scheduleWorkspaceRelease(dev)
       } else {
         releaseDeviceWorkspace(dev)
@@ -507,12 +562,13 @@ async function runV4Inference(params: {
     return await executeWithWebGpuSafeModeRetry({
       device: initialDevice,
       modelEntry,
+      freshDeviceTimeoutMs: acquireLimit,
       runAttempt: (dev, entry) => runAttempt(dev, entry),
       requestFreshDevice: ownsDevice
         ? async ({ failedDevice }) => {
             resetOwnedDevice(failedDevice)
             try {
-              return await getOwnedDevice(model)
+              return await getOwnedDevice(model, acquireLimit)
             } catch {
               return null
             }
@@ -525,6 +581,10 @@ async function runV4Inference(params: {
       },
     })
   } catch (err) {
+    if (ownsDevice) {
+      if (sharedOwnedDevice) resetOwnedDevice(sharedOwnedDevice)
+      if (initialDevice !== sharedOwnedDevice) resetOwnedDevice(initialDevice)
+    }
     if (err instanceof BrainchopError) throw err
     const msg = err instanceof Error ? err.message : String(err)
     record(`brainchop-core: webgpu inference error: ${msg}`)
@@ -932,9 +992,10 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
 
   // 2. Conform to 256^3 1mm LIA uint8 (fHigh = 0.98; constant rejection fused)
   reportProgress('conform', 0.15, { message: 'Conforming volume to 256^3' })
-  let conformed
+  let conformedAffine: number[]
+  let conformedImg: Uint8Array | null
   try {
-    conformed = conformVolumeData({
+    const conformed = conformVolumeData({
       img: orig.data,
       datatypeCode: orig.header.datatypeCode,
       dims: orig.header.dims,
@@ -949,6 +1010,8 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
       comply: Boolean(request.comply),
       rejectConstant: true,
     })
+    conformedAffine = conformed.affine
+    conformedImg = conformed.img as Uint8Array
   } catch (err) {
     await weightsPromise.catch(() => {})
     throw new BrainchopError(
@@ -957,15 +1020,14 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
       log,
     )
   }
-  const conformedImg = conformed.img as Uint8Array
   reportProgress('conform', 0.25)
 
-  // 3. Quantile normalization (0.05..0.95) + intensity copy for PVE fit
+  // 3. Quantile normalization (0.05..0.95); defer allocating the 64 MiB
+  //    float32 intensity volume until after WebGPU inference releases its workspace.
   reportProgress('preprocess', 0.25, { message: 'Computing intensity quantiles' })
   const { qmin, qmax } = computeQuantiles(conformedImg, 0.05, 0.95)
   const normOffset = qmin
   const normRange = qmax - qmin > 0 ? qmax - qmin : 1
-  const catLiteIntensity = linearScaleVolume(conformedImg, normOffset, normRange)
   reportProgress('preprocess', 0.30)
 
   // 4. Fetch weights & run V4 WebGPU grouped tissue-prior inference
@@ -988,6 +1050,9 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
     record,
     reportProgress,
   })
+  // Guarantee the pooled GPU workspace (~680-1,050 MiB unified RAM) is freed
+  // before allocating CPU intensity/fitting buffers.
+  releaseDeviceWorkspace(usedDevice)
 
   try {
     if (outputs.length !== 3) {
@@ -999,18 +1064,24 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
     const priors = outputs.map((arr) =>
       arr instanceof Float32Array ? arr : Float32Array.from(arr),
     )
+    outputs.length = 0
     validateNonZeroFloat32(priors[0], 'GM', log, record)
     validateNonZeroFloat32(priors[1], 'WM', log, record)
     validateNonZeroFloat32(priors[2], 'CSF', log, record)
 
-    // 5. Partial-volume tissue fitting
+    // 5. Partial-volume tissue fitting (updates priors[0..2] in place via a
+    //    1.5 MiB 2-slice ring buffer instead of allocating 3x 64 MiB copies).
     reportProgress('postprocess', 0.85, { message: 'Fitting partial-volume tissues' })
+    let catLiteIntensity: Float32Array | null = linearScaleVolume(conformedImg, normOffset, normRange)
+    conformedImg = null
     const { tissues, stats } = applyCatLitePartialVolume(
       priors,
       catLiteIntensity,
       CONFORM_SHAPE,
       CAT_LITE_OPTIONS,
     )
+    // Drop the 64 MiB intensity volume immediately once fitting completes.
+    catLiteIntensity = null
     if (stats.applied && stats.tissueMeans && stats.tissueSigmas) {
       record(
         `[PVE] means CSF=${stats.tissueMeans.csf.toFixed(3)} GM=${stats.tissueMeans.gray.toFixed(3)} WM=${stats.tissueMeans.white.toFixed(3)}; ` +
@@ -1020,13 +1091,15 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
       record(`[PVE] skipped: ${stats.reason ?? 'unknown'}`)
     }
 
-    const [gmMap, wmMap, csfMap] = tissues
-    const brainMap = new Float32Array(CONFORM_NVOX)
-    for (let i = 0; i < CONFORM_NVOX; i++) {
-      brainMap[i] = gmMap[i] + wmMap[i]
-    }
+    let gmMap: Float32Array | null = tissues[0]
+    let wmMap: Float32Array | null = tissues[1]
+    let csfMap: Float32Array | null = tissues[2]
+    tissues.length = 0
+    priors.length = 0
 
-    // 6. Encode (and optionally reslice trilinearly to native space)
+    // 6. Encode (and optionally reslice trilinearly to native space), dropping
+    //    each 64 MiB float32 map as soon as it is encoded and computing `brain`
+    //    (`gm + wm`) in place into `gmMap` to avoid a 4th 64 MiB Float32Array.
     reportProgress('reslice', 0.93, {
       message: request.saveConform ? 'Encoding conformed tissue maps' : 'Reslicing tissue maps to native space',
     })
@@ -1042,14 +1115,14 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
       throw new BrainchopError('bad-input', msg, log)
     }
     const sameGrid = !request.saveConform &&
-      isSameGrid(CONFORM_SHAPE, conformed.affine, origDims, orig.header.stoXyz)
+      isSameGrid(CONFORM_SHAPE, conformedAffine, origDims, orig.header.stoXyz)
 
     const encodeTissue = (map: Float32Array): Uint8Array => {
       if (request.saveConform) {
         return writeNifti1(orig.header, quantizeFractionToU8(map), {
           dims: CONFORM_SHAPE,
           pixDims: [1, 1, 1],
-          affine: conformed.affine,
+          affine: conformedAffine,
           datatypeCode: NIFTI_DT.UINT8,
           sclSlope: 1 / 255,
           sclInter: 0,
@@ -1064,7 +1137,7 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
         : (resliceVolumeData({
             srcImg: map,
             srcDims: CONFORM_SHAPE,
-            srcAffine: flatToNested4x4(conformed.affine),
+            srcAffine: flatToNested4x4(conformedAffine),
             dstDims: origDims,
             dstAffine: flatToNested4x4(orig.header.stoXyz),
             isLabel: false,
@@ -1084,10 +1157,16 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
       })
     }
 
+    const csf = encodeTissue(csfMap)
+    csfMap = null
     const gm = encodeTissue(gmMap)
     const wm = encodeTissue(wmMap)
-    const csf = encodeTissue(csfMap)
-    const brain = encodeTissue(brainMap)
+    for (let i = 0; i < CONFORM_NVOX; i++) {
+      gmMap[i] = gmMap[i] + wmMap[i]
+    }
+    wmMap = null
+    const brain = encodeTissue(gmMap)
+    gmMap = null
 
     const elapsedMs = performance.now() - started
     reportProgress('complete', 1.0, { message: 'Done' })
