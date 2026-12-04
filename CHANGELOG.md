@@ -2,6 +2,17 @@
 
 All notable changes to BrainChop Core are documented in this file.
 
+## [1.1.7] - 2026-12-03
+
+Fixes the iOS/iPadOS WebGPU crash on 24-channel models, post-crash tab freezes, and `pve` (`segmentTissues`) Jetsam tab reloads on iPhone/iPad while preserving desktop macOS Apple Silicon performance and bit-exact outputs.
+
+### iOS / WebGPU Stability & Memory (`@brainchop/core`)
+- **iOS/iPadOS `LowMem128 + paced` Routing (`#13`):** Split `isIOS` detection (`iPhone|iPad|iPod`, `CriOS`, `FxiOS`, and iPadOS desktop-mode `Macintosh` + `maxTouchPoints > 1`, with worker-safe fallback) out of desktop `isApple` in `detectV4Platform()`. iOS/iPadOS now defaults to `LowMem128 + paced` (`reason=ios`, ~678 MiB chunked submissions) instead of the desktop Apple Silicon `std + single` path (~1,016 MiB unpaced), while honoring explicit `?webgpuMode=standard` overrides and leaving desktop macOS M1–M5 untouched (`layout=std exec=single reason=apple`).
+- **Bounded WebGPU Recovery Timeouts & Worker Reset (`#13`):** Added bounded timeouts to WebGPU adapter/device acquisition (`requestAdapter`, `requestDevice`) and Layer 3 safe-mode `requestFreshDevice()` so a wedged iOS WebKit GPU process can no longer hang indefinitely, and cleanly terminates/resets a wedged worker so subsequent runs in the same tab recover cleanly.
+- **Automatic `webgpu → webgl2/cpu` Failover Under `backend: 'auto'` (`#13`):** When `backend: 'auto'` is active (no explicit `backend: 'webgpu'` and no caller-supplied `device`) and WebGPU still fails with `device-lost`, OOM, or device-acquisition timeout after Layer 3 safe-mode retry, marks WebGPU unhealthy for the session and automatically fails over to WebGL2 (if supported and non-software) or threaded WASM CPU instead of throwing a hard error.
+- **Worker-Safe Safe-Mode Persistence (`#13`):** Added an in-memory safe-mode fallback alongside `localStorage` in `gpu-compatibility.js` and worker-side persistence handling so Layer 3 safe-mode downgrades survive retries and subsequent runs inside Web Workers where `localStorage` is unavailable.
+- **Peak-Memory Reduction for `pve` / `segmentTissues` (`#13`):** Releases the pooled WebGPU workspace before CPU CAT-Lite partial-volume postprocessing, updates tissue priors in-place instead of allocating 3 extra 64 MiB `Float32Array` buffers, drops `catLiteIntensity` immediately after fitting, and quantizes the `brain` (`gm + wm`) output directly to `Uint8Array` — cutting ~1.1 GiB of combined GPU + JS peak RAM on 256³ scans with bit-exact parity (`0` differing bytes across `gm`, `wm`, `csf`, and `brain`).
+
 ## [1.1.6] - 2026-12-03
 
 Fixes WebGPU frontal-only / anterior-extrusion segmentation corruption on Windows Chrome + NVIDIA Ampere (`neuroneural/brainchop#83`) by switching all subgroup conv shaders to 1D `@workgroup_size(256, 1, 1)` and hoisting divergent moment stores, and adds Metal 4 `matmul2d` convolution acceleration for Apple10 (M5) GPUs.
