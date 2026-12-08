@@ -63,7 +63,7 @@
     "build": "npm run copyModels && npm run copyWasm && npm run types && npm run bundle",
     "prepublishOnly": "npm run build",
     "prepack": "node -e \"const fs=require('fs');fs.copyFileSync('../THIRD_PARTY_NOTICES.md','THIRD_PARTY_NOTICES.md');fs.copyFileSync('../LICENSE','LICENSE')\"",
-    "test:unit": "node --test test/webgpu_v4_unit.test.mjs",
+    "test:unit": "node --test test/webgpu_v4_unit.test.mjs test/correction.test.mjs",
     "test:webgpu": "node test/webgpu_v4_e2e.mjs",
     "test": "node test/segment.test.mjs",
     "demo": "node demo/pen-correct/build.mjs"
