@@ -274,7 +274,15 @@ const viewer = $('viewer')
 viewer.addEventListener('dragover', (e) => e.preventDefault())
 viewer.addEventListener('drop', (e) => { e.preventDefault(); openFile(e.dataTransfer.files[0]) })
 
-// Optional sample: a host can set window.PEN_SAMPLE = { url, file, label } before this module runs.
+// Optional sample: a host can set window.PEN_SAMPLE = { url, file, label, maskUrl, maskFile } before this
+// module runs, or pass ?scan=<url>[&label=<hand-label url>] (paths relative to this page).
+{
+  const q = new URLSearchParams(location.search), scan = q.get('scan'), ref = q.get('label')
+  if (scan && !window.PEN_SAMPLE) {
+    const base = (u) => u.split('/').pop()
+    window.PEN_SAMPLE = { url: scan, file: base(scan), label: base(scan) + (ref ? ', with its hand label' : ''), maskUrl: ref || undefined, maskFile: ref ? base(ref) : undefined }
+  }
+}
 if (window.PEN_SAMPLE) {
   $('sample').hidden = false
   $('sample').addEventListener('click', async () => {

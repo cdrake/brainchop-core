@@ -203,7 +203,10 @@ s.update(strokes, { head: 'mlp' })
 
 A runnable demo is in `demo/pen-correct/`: run `npm run build:webgpu`
 and `npm run demo`, serve this folder (for example `npx serve .`) and open
-`/demo/pen-correct/`.
+`/demo/pen-correct/`. To get a "Load sample" button, put a scan (and
+optionally its hand-labeled brain mask) under `demo/pen-correct/sample/`
+(ignored by git) and open
+`/demo/pen-correct/?scan=sample/T1w.nii.gz&label=sample/brainmask.nii.gz`.
 
 ### Bundlers & per-model subpaths
 

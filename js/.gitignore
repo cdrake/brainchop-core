@@ -3,3 +3,4 @@ dist/
 *.tgz
 THIRD_PARTY_NOTICES.md
 demo/pen-correct/main.bundle.js
+demo/pen-correct/sample/
